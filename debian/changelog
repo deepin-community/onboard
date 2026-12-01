@@ -1,3 +1,25 @@
+onboard (1.4.1.1-deepin13) unstable; urgency=medium
+
+  * Port to GTK4, drop the GTK3 dependency (quilt patch, upstream
+    onboard-osk PR#86).
+  * Add debian/patches/1013_gtk4-port.patch: Gtk 4.0/Gdk 4.0, Gio.Menu
+    popover menus, AyatanaAppIndicatorGlib status provider, Xlib-based
+    XEmbed, event controllers; osk extension built against gtk4-x11 with
+    wayland-client and xkbcommon.
+  * Patch also carries the upstream modules and gschema keys the GTK4
+    code needs; unrelated upstream 1.4.4 content (translations, layouts,
+    themes, icons, docs) is not imported, and the security hardening
+    from PR#86 is left out.
+  * debian/control: libgtk-3-dev -> libgtk-4-dev, gir1.2-gtk-3.0 ->
+    gir1.2-gtk-4.0; add libxkbcommon-dev and pkg-config; recommend
+    gir1.2-ayatanaappindicatorglib-2.0 and gir1.2-gtk4layershell-1.0.
+  * Add 1014 patch: probe the AT-SPI bus (org.a11y.Bus.GetAddress) and
+    AyatanaAppIndicatorGlib before use; when either is unusable, disable
+    AT-SPI tracking / fall back to the GTK popover menu instead of
+    aborting the process from libatspi/g_error.
+
+ -- lichenggang <lichenggang@uniontech.com>  Tue, 01 Dec 2026 21:12:45 +0800
+
 onboard (1.4.1.1-deepin12) unstable; urgency=medium
 
   * debian/rules:
