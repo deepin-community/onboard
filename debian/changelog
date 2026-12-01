@@ -17,8 +17,19 @@ onboard (1.4.1.1-deepin13) unstable; urgency=medium
     AyatanaAppIndicatorGlib before use; when either is unusable, disable
     AT-SPI tracking / fall back to the GTK popover menu instead of
     aborting the process from libatspi/g_error.
+  * Add 1015 patch with review fixes: use LAUNCHER_ARCTICA_GREETER so key
+    presses work again, resolve widget surfaces via Gtk.Native, keep X11
+    geometry in logical pixels (HiDPI), restore the XI2 GIL handling,
+    keep Enter/backslash/left Shift on ANSI layouts, restore theme colours
+    for hover/pressed/insensitive keys, fix the indicator menu action
+    namespace and SNI path, and bound the AT-SPI/AppIndicator probes.
+    Also stop the keyboard from stealing the X11 input focus on click
+    (re-apply WM hints after map, _NET_WM_USER_TIME=0, restore focus to
+    the previous window on press), so XTest keys reach the user's input
+    field again.
+    Build-depend on libxext-dev now that osk uses XShape explicitly.
 
- -- lichenggang <lichenggang@uniontech.com>  Tue, 01 Dec 2026 21:12:45 +0800
+ -- lichenggang <lichenggang@uniontech.com>  Wed, 02 Dec 2026 16:10:00 +0800
 
 onboard (1.4.1.1-deepin12) unstable; urgency=medium
 

@@ -1,0 +1,987 @@
+Description: Fix regressions found while reviewing the GTK4 port.
+Author: lichenggang <lichenggang@uniontech.com>
+Forwarded: not-needed
+Last-Update: 2026-12-02
+Comment:
+ Follow-up fixes on top of 1013/1014:
+ .
+ * Keyboard: use LAUNCHER_ARCTICA_GREETER (the 1.4.4 Unity rename was
+   ported incompletely); every key press raised AttributeError, so Onboard
+   could not type at all. Also fix is_first_layer_active(), which passed
+   the whole layer-id dict and forced a full relayout on every release.
+ * Focus: DDE/KWin activates the keyboard on click even with WM_HINTS
+   input=False, so XTest keys went to Onboard instead of the user's text
+   field. Re-apply the X11 hints after GTK maps the window, mark the map
+   with _NET_WM_USER_TIME=0, and give the input focus back to the
+   previously focused window on every press.
+ * WindowUtils: resolve the GdkSurface through Gtk.Widget.get_native() so
+   popups/dwell/touch handles on plain widgets stop raising AttributeError;
+   convert X11 device pixels to GTK logical pixels at the X boundary, which
+   previously doubled the saved window geometry at GDK_SCALE=2.
+ * KbdWindow: base implementations for the monitor callbacks used by
+   KbdPlugWindow, real X11 workareas for docking, logical layer-shell
+   exclusive zones, restored floating anchors, and _XEMBED_INFO for --xid.
+ * osk_devices: hold the GIL around the XI2 event handlers again (the port
+   had reverted the Ensure-Python-GIL-handling fix).
+ * LayoutLoaderSVG: fall back to the generic SVG id when an ANSI physical
+   layout remap target is missing, which dropped Enter/backslash/left Shift
+   from all shipped layouts.
+ * Appearance: restore the previous colour-state rules so hovered and
+   pressed keys keep their theme colours, and dim insensitive keys again.
+ * Indicator: use libayatana's "indicator." action namespace, accept the
+   /org/ayatana/appindicator/<id> SNI path, bound the capability probe, and
+   let the icon palette open its context menu through a PopoverMenu.
+ * TouchInput/XInput: dispatch pressed pointer motion (no GestureDrag
+   exists) and poll the root pointer through osk.Util instead of passing
+   GdkX11's xlib.Display wrapper to ctypes.
+ * Bound the AT-SPI bus probe (observer/cancellable argument order fixed),
+   fix the popup-duration default, the mangled status-icon-provider label,
+   and the initial xembed toggle side effect.
+ .
+---
+diff --git a/Onboard/Appearance.py b/Onboard/Appearance.py
+index 72e4a8b..71d862a 100644
+--- a/Onboard/Appearance.py
++++ b/Onboard/Appearance.py
+@@ -474,10 +474,11 @@ class ColorScheme(object):
+         """
+ 
+         if state is None:
+-            state = key.get_state()
+-            if "insensitive" in state:
+-                state["insensitive"] = not key.sensitive
+-                del state["sensitive"]
++            state = dict(key.get_state())
++            # get_state() reports the positive "sensitive" flag; the colour
++            # rules match the negative "insensitive" state.
++            if "sensitive" in state:
++                state["insensitive"] = not state.pop("sensitive")
+ 
+         rgb = None
+         opacity = None
+@@ -697,15 +698,11 @@ class ColorScheme(object):
+                 rgba = colors["locked"]
+             elif state.get("active"):
+                 rgba = colors["active"]
+-            elif state.get("hover"):
+-                rgba = colors["hover"]
+             else:
+                 rgba = colors["fill"]
+ 
+         elif element == "stroke":
+             rgba == colors["stroke"]
+-            if state.get("hover"):
+-                rgba = colors["hover"]
+         elif element == "label":
+ 
+             if key.is_correction_key():
+@@ -713,9 +710,6 @@ class ColorScheme(object):
+             else:
+                 rgba = colors["label"]
+ 
+-            if state.get("hover"):
+-                rgba = colors["hover"]
+-                
+             # dim label color for insensitive keys
+             if state.get("insensitive"):
+                 rgba = self._get_insensitive_color(key, state, element)
+@@ -1466,17 +1460,12 @@ class KeyColor(Color):
+             default = value  # "don't care", always match unspecified states
+ 
+             if element == "fill" and \
+-               attr in ["active", "locked", "pressed", "scanned", "hover"] and \
++               attr in ["active", "locked", "pressed", "scanned"] and \
+                not attr in self.state:
+                 default = False   # consider unspecified states to be False
+ 
+             if (element == "label" or element == "secondary-label") and \
+-               attr in [ "insensitive", "pressed", "hover"] and \
+-               not attr in self.state:
+-                default = False   # consider unspecified states to be False
+-                
+-            if (element == "stroke") and \
+-               attr in [ "hover", "pressed" ] and \
++               attr in ["insensitive"] and \
+                not attr in self.state:
+                 default = False   # consider unspecified states to be False
+ 
+diff --git a/Onboard/AtspiStateTracker.py b/Onboard/AtspiStateTracker.py
+index ede8db4..30e1f40 100644
+--- a/Onboard/AtspiStateTracker.py
++++ b/Onboard/AtspiStateTracker.py
+@@ -77,11 +77,21 @@ def atspi_bus_available():
+         if not address:
+             raise ValueError("empty accessibility bus address")
+ 
+-        connection = Gio.DBusConnection.new_for_address_sync(
+-            address,
+-            Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT |
+-            Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+-            None, None)
++        # Bound the connect handshake too: a stale bus socket can accept the
++        # connection and then never answer, which would block startup.
++        cancellable = Gio.Cancellable()
++        timeout_id = GLib.timeout_add_seconds(
++            2, lambda: (cancellable.cancel(), GLib.SOURCE_REMOVE)[1])
++        try:
++            connection = Gio.DBusConnection.new_for_address_sync(
++                address,
++                Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT |
++                Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
++                None,          # observer
++                cancellable)   # cancellable
++        finally:
++            if timeout_id:
++                GLib.source_remove(timeout_id)
+         connection.close_sync(None)
+         _atspi_bus_available = True
+     except Exception as ex:
+diff --git a/Onboard/IconPalette.py b/Onboard/IconPalette.py
+index 96b2cfd..d168416 100644
+--- a/Onboard/IconPalette.py
++++ b/Onboard/IconPalette.py
+@@ -277,7 +277,7 @@ class IconPalette(WindowRectPersist, WindowManipulator, Gtk.Window):
+             gesture, Gdk.EventType.BUTTON_PRESS, (x, y), button)
+ 
+         if event.event and event.event.triggers_context_menu():
+-            self._menu.popup(event.button, event.get_time())
++            self._menu.popup(event.button, event.get_time(), parent=self)
+             return
+ 
+         if button == Gdk.BUTTON_PRIMARY:
+diff --git a/Onboard/Indicator.py b/Onboard/Indicator.py
+index 3332710..77c1ee5 100644
+--- a/Onboard/Indicator.py
++++ b/Onboard/Indicator.py
+@@ -46,7 +46,9 @@ indicator functionality.
+ from __future__ import division, print_function, unicode_literals
+ 
+ import os
++import signal
+ import sys
++import time
+ import subprocess
+ 
+ from Onboard.Version import require_gi_versions
+@@ -64,6 +66,14 @@ _logger = logging.getLogger("Indicator")
+ from Onboard.Config import Config
+ config = Config()
+ 
++# libayatana-appindicator-glib exports the menu and the action group on the
++# same D-Bus object and requires every menu item action to live in the
++# "indicator." namespace (see app_indicator_set_menu()'s documentation). The
++# GSimpleActionGroup itself keeps the bare action names ("show", ...),
++# which is also what set_secondary_activate_target() looks up.
++ACTION_PREFIX = "indicator."
++ACTION_GROUP_PREFIX = ACTION_PREFIX[:-1]
++
+ _appindicator_usable = None
+ 
+ 
+@@ -106,10 +116,24 @@ def appindicator_usable():
+             finally:
+                 os._exit(127)
+ 
+-        _, status = os.waitpid(pid, 0)
++        # Never block startup forever if the probe child gets stuck in
++        # D-Bus/library initialization.
++        status = None
++        deadline = time.time() + 5.0
++        while True:
++            wpid, wstatus = os.waitpid(pid, os.WNOHANG)
++            if wpid == pid:
++                status = wstatus
++                break
++            if time.time() >= deadline:   # pragma: no cover - stuck library
++                os.kill(pid, signal.SIGKILL)
++                os.waitpid(pid, 0)
++                break
++            time.sleep(0.05)
+         os.close(null_fd)
+-        _appindicator_usable = \
+-            os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
++        _appindicator_usable = bool(
++            status is not None and os.WIFEXITED(status) and
++            os.WEXITSTATUS(status) == 0)
+     except Exception:
+         _appindicator_usable = False
+ 
+@@ -194,34 +218,41 @@ class ContextMenu(GObject.GObject):
+ 
+         section = Gio.Menu()
+         self._show_item = Gio.MenuItem.new(self._show_label,
+-                                           "onboard.show")
++                                           ACTION_PREFIX + "show")
+         section.append_item(self._show_item)
+ 
+         if not config.lockdown.disable_preferences:
+             # Translators: label of a menu item. It used to be stock item
+             # STOCK_PREFERENCES until Gtk 3.10 deprecated those.
+-            section.append(_("_Preferences"), "onboard.settings")
++            section.append(_("_Preferences"), ACTION_PREFIX + "settings")
+         menu.append_section(None, section)
+ 
+         section = Gio.Menu()
+-        section.append(_("_Help"), "onboard.help")
++        section.append(_("_Help"), ACTION_PREFIX + "help")
+ 
+         if not config.lockdown.disable_quit:
+             # Translators: label of a menu item. It used to be stock item
+             # STOCK_QUIT until Gtk 3.10 deprecated those.
+-            section.append(_("_Quit"), "onboard.quit")
++            section.append(_("_Quit"), ACTION_PREFIX + "quit")
+         menu.append_section(None, section)
+ 
+     def popup(self, button=3, activate_time=0, data=None,
+-              menu_position_func=None):
++              menu_position_func=None, parent=None):
+         """
+         Show the menu at the pointer.
+ 
+         On the D-Bus path the StatusNotifierItem host pops the menu up by
+-        itself; this entry point is only meaningful for the GTK4-native
+-        fallback, where it opens the PopoverMenu.
++        itself. For GTK4-native callers (icon palette right-click, fallback
++        backend) a PopoverMenu is created on demand and anchored to the
++        widget passed in *parent*.
+         """
+         popover = getattr(self, "_popover", None)
++        if popover is None and parent is not None:
++            popover = Gtk.PopoverMenu.new_from_model(self._menu)
++            popover.set_parent(parent)
++            parent.insert_action_group(ACTION_GROUP_PREFIX, self.actions)
++            self._popover = popover
++
+         if popover is not None:
+             self.update_items()
+             popover.popup()
+@@ -451,10 +482,11 @@ class _SniActivateFilter:
+             if message.get_member() != "Activate":
+                 return message
+             # Only react to our own indicator's object path. The library
+-            # registers /org/ayatana/notification/item/<id> (and legacy
+-            # /StatusNotifierItem on some versions); match on the suffix.
++            # exports it at /org/ayatana/appindicator/<id>; older builds used
++            # /org/ayatana/notification/item/<id> or /StatusNotifierItem.
+             path = message.get_path() or ""
+-            if "notification/item" not in path and \
++            if "ayatana/appindicator/" not in path and \
++               "notification/item" not in path and \
+                not path.endswith("/StatusNotifierItem"):
+                 return message
+             _logger.debug("SNI Activate received on %s", path)
+@@ -515,7 +547,10 @@ class BackendGtkPopover(BackendBase):
+     def _attach(self, window):
+         self._window = window
+         self._popover.set_parent(window)
+-        window.insert_action_group("onboard", self._menu.actions)
++        # Insert our action group under the same prefix the menu items use;
++        # libayatana requires "indicator." on the D-Bus side, Gtk.PopoverMenu
++        # resolves the identical names locally.
++        window.insert_action_group(ACTION_GROUP_PREFIX, self._menu.actions)
+ 
+     def set_visible(self, visible):
+         if visible and self._window is None:
+diff --git a/Onboard/KbdWindow.py b/Onboard/KbdWindow.py
+index fd48af0..487e640 100644
+--- a/Onboard/KbdWindow.py
++++ b/Onboard/KbdWindow.py
+@@ -94,6 +94,10 @@ class KbdWindowBase:
+         self._window_hints_initialized = False
+         self._type_hint = None
+         self._transparency_css_provider = None
++        # Last focused window that is not this keyboard; used to give the
++        # caret back after DDE/KWin focuses us on a click (it ignores
++        # WM_HINTS input=False for click-to-focus).
++        self._last_other_active_window = None
+ 
+         self._known_window_rects = []
+         self._written_window_rects = {}
+@@ -289,6 +293,14 @@ class KbdWindowBase:
+                 _logger.warning("osk.Util.%s failed: %s", method, e)
+             return False
+ 
++    def reset_monitor_workarea(self):
++        """Monitor workarea cache; KbdWindow adds the docking rebuild."""
++        self._monitor_workarea = {}
++
++    def update_docking_monitor(self):
++        """Docking is only implemented in KbdWindow; keep base callbacks safe."""
++        return False
++
+     def _on_display_items_changed(self, model, position, removed, added):
+         self._connect_monitors()
+         self.reset_monitor_workarea()
+@@ -395,8 +407,8 @@ class KbdWindowBase:
+ 
+         self.keyboard_widget.supports_alpha = self.supports_alpha
+ 
+-        _logger.debug("display changed, supports_alpha={}",
+-                      self.supports_alpha)
++        _logger.debug("display changed, supports_alpha={}"
++                      .format(self.supports_alpha))
+ 
+         # GTK4 selects the visual itself. A transparent CSS background on the
+         # window and its child replaces set_visual/override_background_color.
+@@ -445,6 +457,7 @@ class KbdWindowBase:
+         self._connect(surface, "notify::state", self._on_toplevel_state_notify)
+         self._connect(surface, "layout", self._on_surface_layout)
+         self._connect(surface, "notify::mapped", self._on_mapped_notify)
++        self._connect(self, "map", self._on_map_apply_hints)
+         self._connect(surface, "enter-monitor", self._on_surface_monitor_changed)
+         self._connect(surface, "leave-monitor", self._on_surface_monitor_changed)
+ 
+@@ -454,6 +467,7 @@ class KbdWindowBase:
+             pass
+         else:
+             self._apply_window_hints()
++            self._track_active_window()
+             set_unity_property(self)
+ 
+         if not config.xid_mode:
+@@ -486,6 +500,12 @@ class KbdWindowBase:
+                               config.quirks.get_window_type_hint(self))
+         self._type_hint = config.quirks.get_window_type_hint(self)
+         self._set_native_hint("set_accept_focus", False)
++        # GTK4 has no focus-on-map API and always writes WM_HINTS
++        # input=True while mapping, so a WM would otherwise focus the
++        # keyboard and steal the caret from the user's text field. A zero
++        # _NET_WM_USER_TIME marks the map as "not user initiated", which
++        # Mutter/KWin honour by keeping the current focus.
++        self._set_native_hint("set_x_property", "_NET_WM_USER_TIME", 0)
+         self._set_native_hint("set_above", True)
+         self._window_hints_initialized = True
+ 
+@@ -658,8 +678,18 @@ class KbdWindowBase:
+         # sync for auto-show and D-Bus even before the map signal arrives.
+         self._visible = bool(self.get_visible())
+ 
++    def _on_map_apply_hints(self, *args):
++        """Re-apply WM hints after GTK has written its own during mapping."""
++        self._apply_window_hints()
++
+     def _on_mapped_notify(self, widget, pspec=None):
+         mapped = self.get_mapped()
++        if mapped:
++            # GTK writes its own WM_HINTS while mapping; re-apply the
++            # accept-focus/user-time hints afterwards so the WM keeps the
++            # caret in the user's application and clicks don't focus the
++            # keyboard.
++            self._apply_window_hints()
+         if not mapped:
+             self._visible = False
+         else:
+@@ -852,7 +882,8 @@ class KbdWindow(KbdWindowBase, WindowRectPersist, Gtk.Window):
+         self.connect("close-request", self._on_delete_event)
+ 
+         self._osk_util.connect_root_property_notify(["_NET_WORKAREA",
+-                                                     "_NET_CURRENT_DESKTOP"],
++                                                     "_NET_CURRENT_DESKTOP",
++                                                     "_NET_ACTIVE_WINDOW"],
+                                                 self._on_root_property_notify)
+ 
+         once = CallOnce(100).enqueue  # call at most once per 100ms
+@@ -919,6 +950,40 @@ class KbdWindow(KbdWindowBase, WindowRectPersist, Gtk.Window):
+             #          window and it is brought to the current desktop anyway.
+             self._desktop_switch_count += 1
+ 
++        elif property == "_NET_ACTIVE_WINDOW":
++            self._track_active_window()
++
++    def _track_active_window(self):
++        """Remember the last focused window that isn't the keyboard."""
++        if config.xid_mode:
++            return
++        try:
++            active = self._osk_util.get_active_window()
++            xid = self._get_native_xid()
++            if active and xid and int(active) != int(xid):
++                self._last_other_active_window = int(active)
++        except (AttributeError, RuntimeError, TypeError, ValueError):
++            pass
++
++    def restore_input_focus(self):
++        """
++        Give the X input focus back to the application the user was typing
++        in. DDE/KWin activates the keyboard on click even with WM_HINTS
++        input=False, which would otherwise deliver XTest keys to Onboard.
++        """
++        if config.xid_mode:
++            return
++        previous = self._last_other_active_window
++        if not previous:
++            return
++        try:
++            xid = self._get_native_xid()
++            active = self._osk_util.get_active_window()
++            if xid and active and int(active) == int(xid):
++                self._osk_util.set_input_focus(previous)
++        except (AttributeError, RuntimeError, TypeError, ValueError):
++            pass
++
+     def _on_map_event(self, user_data):
+         pass
+ 
+@@ -1585,6 +1650,11 @@ class KbdWindow(KbdWindowBase, WindowRectPersist, Gtk.Window):
+             if not enable:
+                 WaylandUtils.set_exclusive_zone(self, 0)
+                 WaylandUtils.clear_anchors(self)
++                if not config.is_docking_enabled():
++                    # Back to the floating keyboard: keep the same
++                    # bottom/left/right anchoring used at startup, otherwise
++                    # the surface stays unanchored and cannot be moved.
++                    WaylandUtils.set_anchor_bottom(self, expand=True)
+                 self._current_struts = None
+                 return
+             rect = self.get_dock_rect()
+@@ -1592,8 +1662,9 @@ class KbdWindow(KbdWindowBase, WindowRectPersist, Gtk.Window):
+                 WaylandUtils.set_anchor_bottom(self, expand=expand)
+             else:     # Top
+                 WaylandUtils.set_anchor_top(self, expand=expand)
+-            scale = config.window_scaling_factor or 1.0
+-            WaylandUtils.set_exclusive_zone(self, int(rect.h * scale))
++            # gtk-layer-shell's exclusive zone is in surface-local (logical)
++            # units, the same units as rect.h; do not scale it.
++            WaylandUtils.set_exclusive_zone(self, max(1, int(round(rect.h))))
+             self._current_struts = ("layer-shell", rect.h, edge, expand)
+             return
+ 
+@@ -1800,15 +1871,19 @@ class KbdWindow(KbdWindowBase, WindowRectPersist, Gtk.Window):
+             return self.get_rootwin_rect()
+         monitor_index = min(max(0, int(monitor_index)), len(monitors) - 1)
+         monitor = monitors[monitor_index]
+-        # GTK4 removed Gdk.Monitor.get_workarea(). X11 workarea is exposed
+-        # by the native helper (which also handles strut feedback). Keep a
+-        # geometry fallback so docking remains usable on other backends.
+-        try:
+-            area = self._osk_util.get_monitor_workarea(monitor_index)
+-        except AttributeError:
+-            g = monitor.get_geometry()
+-            area = (g.x, g.y, g.width, g.height)
+-        return Rect(*area)
++        # Gdk.Monitor.get_workarea() was removed in GTK4, but the X11
++        # backend's monitor object still implements it and returns the
++        # _NET_WORKAREA-adjusted rectangle in logical pixels. Fall back to
++        # the full monitor geometry on compositors without workareas.
++        get_workarea = getattr(monitor, "get_workarea", None)
++        if get_workarea is not None:
++            try:
++                wa = get_workarea()
++                return Rect(wa.x, wa.y, wa.width, wa.height)
++            except (AttributeError, TypeError):
++                pass
++        g = monitor.get_geometry()
++        return Rect(g.x, g.y, g.width, g.height)
+ 
+     @staticmethod
+     def get_rootwin_rect():
+@@ -1864,6 +1939,15 @@ class KbdPlugWindow(KbdWindowBase, WindowRectTracker, Gtk.Window):
+             raise RuntimeError(
+                 "XEmbed mode requires an X11 GdkSurface in GTK4; "
+                 "the current display has no native X11 window")
++        # Gtk.Plug used to set _XEMBED_INFO implicitly; without it hosts
++        # (arctica-greeter, gnome-screensaver) don't treat the window as an
++        # XEmbed client. The XEMBED message/focus half is handled by the
++        # embedder helper.
++        try:
++            from Onboard.XEmbed import set_xembed_info
++            set_xembed_info(self.get_id(), True)
++        except Exception as e:
++            _logger.warning("Could not set _XEMBED_INFO: %s", e)
+         self.present()
+ 
+     def _on_configure_event(self, widget=None, event=None):
+diff --git a/Onboard/Keyboard.py b/Onboard/Keyboard.py
+index 31957bd..c85dd65 100644
+--- a/Onboard/Keyboard.py
++++ b/Onboard/Keyboard.py
+@@ -1130,7 +1130,8 @@ class Keyboard(WordSuggestions):
+                 self._active_layer_ids[parent_layer_id] = layer_id
+ 
+     def is_first_layer_active(self, parent_layer_id=None):
+-        return self.is_first_layer_id(self._active_layer_ids, parent_layer_id)
++        return self.is_first_layer_id(self.get_active_layer_id(parent_layer_id),
++                                      parent_layer_id)
+ 
+     def _init_active_layers(self):
+         """
+@@ -1901,7 +1902,7 @@ class Keyboard(WordSuggestions):
+         """
+         Activate the first layer if key allows it.
+         """
+-        if not self.is_first_layer_active() != 0 and \
++        if not self.is_first_layer_active() and \
+            not self._layer_locked:
+ 
+             unlatch = key.can_unlatch_layer()
+@@ -2221,7 +2222,7 @@ class Keyboard(WordSuggestions):
+ 
+             # Unity-greeter gets return stuck on login again in Zesty.
+             # -> sent key-down/key-up on release
+-            if config.launched_by == config.LAUNCHER_UNITY_GREETER:
++            if config.launched_by == config.LAUNCHER_ARCTICA_GREETER:
+                 action = KeyCommon.DELAYED_STROKE_ACTION
+ 
+         return action
+diff --git a/Onboard/KeyboardPopups.py b/Onboard/KeyboardPopups.py
+index 10edf35..6479a35 100644
+--- a/Onboard/KeyboardPopups.py
++++ b/Onboard/KeyboardPopups.py
+@@ -497,10 +497,12 @@ class LayoutPopup(KeyboardPopupDrawable, LayoutView, TouchInput):
+     def _on_destroy_event(self, user_data):
+         self.cleanup()
+ 
+-    def on_enter_notify(self, controller, x, y):
++    # Called both by the GTK4 motion controller (controller, x, y) and by
++    # InputEventSource (widget, event); accept either signature.
++    def on_enter_notify(self, controller, x=None, y=None):
+         self.stop_close_timer()
+ 
+-    def on_leave_notify(self, controller):
++    def on_leave_notify(self, controller, *args):
+         self.start_close_timer()
+ 
+     def on_input_sequence_begin(self, sequence):
+diff --git a/Onboard/KeyboardWidget.py b/Onboard/KeyboardWidget.py
+index 3db5eb7..306b695 100644
+--- a/Onboard/KeyboardWidget.py
++++ b/Onboard/KeyboardWidget.py
+@@ -1062,6 +1062,15 @@ class KeyboardWidget(Gtk.DrawingArea, WindowManipulatorAspectRatio,
+ 
+     def on_input_sequence_begin(self, sequence):
+         """ Button press/touch begin """
++        # DDE/KWin activates the keyboard on click even though its
++        # WM_HINTS say input=False. Hand the X input focus back to the
++        # application the user was typing in before we synthesize keys.
++        window = self.get_kbd_window()
++        if window is not None:
++            restore = getattr(window, "restore_input_focus", None)
++            if restore is not None:
++                restore()
++
+         self.keyboard.on_activity_detected()
+ 
+         self.stop_click_polling()
+diff --git a/Onboard/LayoutLoaderSVG.py b/Onboard/LayoutLoaderSVG.py
+index 16e4811..2e4a0fb 100644
+--- a/Onboard/LayoutLoaderSVG.py
++++ b/Onboard/LayoutLoaderSVG.py
+@@ -456,6 +456,12 @@ class LayoutLoaderSVG:
+                 # try svg_id first, if there is one
+                 if key.svg_id != key.id:
+                     svg_node = svg_nodes.get(key.svg_id)
++                    if svg_node is None:
++                        # Physical-layout remaps (e.g. RTRN -> RTRN_ansi)
++                        # may point at ids a theme doesn't provide. Never
++                        # drop a key just because the special geometry is
++                        # missing; fall back to the generic id.
++                        svg_node = svg_nodes.get(key.id)
+                 else:
+                     # then the regular id
+                     svg_node = svg_nodes.get(key.id)
+diff --git a/Onboard/TouchInput.py b/Onboard/TouchInput.py
+index f6098d3..8379e0c 100644
+--- a/Onboard/TouchInput.py
++++ b/Onboard/TouchInput.py
+@@ -357,6 +357,7 @@ class InputEventSource(EventSource, XIDeviceEventLogger):
+         EventSource.emit(self, "button-release", adapted)
+ 
+     def _on_gtk_stylus_down(self, gesture, x, y):
++        self._stylus_active = True
+         adapted = self._new_gtk_event(gesture, Gdk.EventType.BUTTON_PRESS,
+                                       (x, y), gesture.get_current_button() or 1)
+         self._on_button_press_event(self, adapted)
+@@ -367,6 +368,7 @@ class InputEventSource(EventSource, XIDeviceEventLogger):
+         self._on_motion_event(self, adapted)
+ 
+     def _on_gtk_stylus_up(self, gesture, x, y):
++        self._stylus_active = False
+         adapted = self._new_gtk_event(gesture, Gdk.EventType.BUTTON_RELEASE,
+                                       (x, y), gesture.get_current_button() or 1)
+         self._on_button_release_event(self, adapted)
+@@ -389,9 +391,11 @@ class InputEventSource(EventSource, XIDeviceEventLogger):
+         self._on_leave_notify(self, adapted)
+ 
+     def _on_gtk_motion(self, controller, x, y):
+-        # GestureDrag owns pressed pointer/stylus motion and touch sequences.
+-        # Only dispatch unpressed motion here to avoid duplicate key updates.
+-        if controller.get_current_event_state() & BUTTON123_MASK:
++        # Keep pressed pointer motion flowing: there is no Gtk.GestureDrag in
++        # the GTK4 controller set, and drag-selection/window dragging depend
++        # on it. Stylus motion is delivered by GestureStylus; skip the
++        # duplicate from EventControllerMotion while a pen is down.
++        if self._stylus_active:
+             return
+         adapted = self._new_gtk_event(controller, Gdk.EventType.MOTION_NOTIFY,
+                                       (x, y))
+@@ -703,6 +707,7 @@ class TouchInput(InputEventSource):
+ 
+         self._last_event_was_touch = False
+         self._last_sequence_time = 0
++        self._stylus_active = False
+ 
+         self._gesture = NO_GESTURE
+         self._gesture_begin_point = (0, 0)
+diff --git a/Onboard/WindowUtils.py b/Onboard/WindowUtils.py
+index fa6bea0..73a0b8c 100644
+--- a/Onboard/WindowUtils.py
++++ b/Onboard/WindowUtils.py
+@@ -50,9 +50,37 @@ def _get_osk_util():
+     return _osk_util
+ 
+ 
++def _get_widget_surface(widget):
++    """
++    Return the GdkSurface backing a widget.
++
++    Gtk.Window implements Gtk.Native directly, plain widgets (e.g. the
++    KeyboardWidget/LayoutView drawing areas) only expose the nearest native
++    ancestor through Gtk.Widget.get_native(). Using get_surface() blindly
++    made every popup/dwell/touch-handle coordinate conversion raise
++    AttributeError.
++    """
++    get_surface = getattr(widget, "get_surface", None)
++    if get_surface is not None:
++        return get_surface()
++    get_native = getattr(widget, "get_native", None)
++    if get_native is not None:
++        native = get_native()
++        if native is not None:
++            return native.get_surface()
++    return None
++
++
++def _get_scale_factor(widget):
++    try:
++        return int(widget.get_scale_factor()) or 1
++    except (AttributeError, TypeError, ValueError):
++        return 1
++
++
+ def get_native_xid(window):
+     """ Return the X11 window ID for a realized GTK4 window. """
+-    surface = window.get_surface()
++    surface = _get_widget_surface(window)
+     if surface and hasattr(surface, "get_xid"):
+         return surface.get_xid()
+     return None
+@@ -60,8 +88,14 @@ def get_native_xid(window):
+ 
+ def _apply_pending_geometry(window, *_args):
+     rect = getattr(window, "_onboard_pending_geometry", None)
+-    if rect is not None and get_native_xid(window):
+-        _get_osk_util().move_resize(window.get_surface().get_xid(), *rect)
++    if rect is not None:
++        xid = get_native_xid(window)
++        if xid:
++            scale = _get_scale_factor(window)
++            x, y, w, h = rect
++            _get_osk_util().move_resize(
++                xid, int(round(x * scale)), int(round(y * scale)),
++                max(1, int(round(w * scale))), max(1, int(round(h * scale))))
+ 
+ 
+ def _remember_geometry(window, x, y, w, h):
+@@ -72,10 +106,22 @@ def _remember_geometry(window, x, y, w, h):
+ 
+ 
+ def get_window_geometry(window):
+-    """ Return root coordinates and the native size of a GTK4 window. """
++    """
++    Return root coordinates and the size of a GTK4 window.
++
++    The values are in GTK logical pixels. X11 reports device pixels, so the
++    scale factor is applied at the X boundary here and in move_resize_window.
++    """
+     xid = get_native_xid(window)
+     if xid:
+-        return _get_osk_util().get_window_geometry(xid)
++        x, y, w, h = _get_osk_util().get_window_geometry(xid)
++        scale = _get_scale_factor(window)
++        if scale != 1:
++            x = int(round(x / scale))
++            y = int(round(y / scale))
++            w = int(round(w / scale))
++            h = int(round(h / scale))
++        return x, y, w, h
+ 
+     rect = getattr(window, "_onboard_pending_geometry", None)
+     if rect is not None:
+@@ -99,7 +145,10 @@ def move_resize_window(window, x, y, w, h):
+     window.set_default_size(w, h)
+     xid = get_native_xid(window)
+     if xid:
+-        _get_osk_util().move_resize(xid, int(x), int(y), w, h)
++        scale = _get_scale_factor(window)
++        _get_osk_util().move_resize(
++            xid, int(round(x * scale)), int(round(y * scale)),
++            max(1, int(round(w * scale))), max(1, int(round(h * scale))))
+ 
+ 
+ def move_window(window, x, y):
+@@ -786,12 +835,7 @@ class WindowRectTracker:
+         return Gtk.Widget.get_scale_factor(self)
+ 
+     def _apply_window_scaling_factor(self, values):
+-        """ Keep the legacy override-redirect X11 scaling compensation. """
+-        if self._override_redirect:
+-            scale = self.get_scale_factor()
+-            if scale:
+-                scale = 1.0 / scale
+-                values = (values[0] * scale, values[1] * scale)
++        """ Compatibility hook; geometry is normalized to logical pixels. """
+         return values
+ 
+     def get_screen_orientation(self):
+@@ -1082,8 +1126,11 @@ def canvas_to_root_window_point(window, point):
+ 
+ def get_monitor_dimensions(window):
+     """ Return logical and physical dimensions of the current monitor. """
+-    display = window.get_display()
+-    surface = window.get_surface()
++    display = getattr(window, "get_display", lambda: None)()
++    if display is None:
++        from gi.repository import Gdk
++        display = Gdk.Display.get_default()
++    surface = _get_widget_surface(window)
+     monitor = None
+     if display and surface:
+         monitor = display.get_monitor_at_surface(surface)
+diff --git a/Onboard/XInput.py b/Onboard/XInput.py
+index 54dbe66..7177350 100644
+--- a/Onboard/XInput.py
++++ b/Onboard/XInput.py
+@@ -21,8 +21,6 @@ from __future__ import division, print_function, unicode_literals
+ 
+ import sys
+ import copy
+-import ctypes
+-import ctypes.util
+ 
+ from Onboard.Version        import require_gi_versions
+ require_gi_versions()
+@@ -37,54 +35,25 @@ import logging
+ _logger = logging.getLogger(__name__)
+ 
+ 
++_osk_util = None
++
++
+ def get_root_pointer():
+     """
+-    Poll the X11 root pointer without GDK3's removed root-window API.
++    Poll the X11 root pointer through the native helper.
+ 
+     Returns (x, y, modifier/button state), or None on non-X11 displays. X11
+     button bits have the same values as Gdk.ModifierType.BUTTON[123]_MASK.
+-    This intentionally uses GTK's existing Display connection.
++    The previous ctypes implementation passed GdkX11's xlib.Display wrapper
++    to XQueryPointer and raised ArgumentError on every call.
+     """
+-    display = Gdk.Display.get_default()
+-    if display is None or not hasattr(display, "get_xdisplay"):
+-        return None
+-
+-    global _x11
+-    if _x11 is None:
+-        library = ctypes.util.find_library("X11")
+-        if not library:
+-            return None
+-        _x11 = ctypes.CDLL(library)
+-        _x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+-        _x11.XDefaultRootWindow.restype = ctypes.c_ulong
+-        _x11.XQueryPointer.argtypes = [
+-            ctypes.c_void_p, ctypes.c_ulong,
+-            ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+-            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+-            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+-            ctypes.POINTER(ctypes.c_uint)]
+-        _x11.XQueryPointer.restype = ctypes.c_int
+-
+-    root_return = ctypes.c_ulong()
+-    child_return = ctypes.c_ulong()
+-    root_x = ctypes.c_int()
+-    root_y = ctypes.c_int()
+-    win_x = ctypes.c_int()
+-    win_y = ctypes.c_int()
+-    mask = ctypes.c_uint()
+-    root = _x11.XDefaultRootWindow(display.get_xdisplay())
+-    if not _x11.XQueryPointer(display.get_xdisplay(), root,
+-                              ctypes.byref(root_return),
+-                              ctypes.byref(child_return),
+-                              ctypes.byref(root_x), ctypes.byref(root_y),
+-                              ctypes.byref(win_x), ctypes.byref(win_y),
+-                              ctypes.byref(mask)):
++    global _osk_util
++    try:
++        if _osk_util is None:
++            _osk_util = osk.Util()
++        return _osk_util.get_root_pointer()
++    except (AttributeError, RuntimeError, OSError):
+         return None
+-    return root_x.value, root_y.value, mask.value
+-
+-
+-_x11 = None
+-
+ 
+ class XIEventType:
+     """ enum of XInput events """
+diff --git a/Onboard/osk/osk_devices.c b/Onboard/osk/osk_devices.c
+index 85cc4b9..d0add2e 100644
+--- a/Onboard/osk/osk_devices.c
++++ b/Onboard/osk/osk_devices.c
+@@ -423,6 +423,10 @@ osk_devices_call_event_handler_device (OskDevices *dev,
+                                        int         source_id
+ )
+ {
++    /* This runs from a raw GLib source without the GIL; keep the whole
++     * handler (including Py_DECREF) protected like the downstream
++     * Ensure-Python-GIL-handling-in-event-handlers.patch does. */
++    PyGILState_STATE gstate = PyGILState_Ensure ();
+     OskDeviceEvent *ev = new_device_event();
+     if (ev)
+     {
+@@ -436,6 +440,7 @@ osk_devices_call_event_handler_device (OskDevices *dev,
+ 
+         Py_DECREF(ev);
+     }
++    PyGILState_Release (gstate);
+ }
+ 
+ static void
+@@ -455,6 +460,7 @@ osk_devices_call_event_handler_pointer (OskDevices  *dev,
+                                         unsigned int time
+ )
+ {
++    PyGILState_STATE gstate = PyGILState_Ensure ();
+     OskDeviceEvent *ev = new_device_event();
+     if (ev)
+     {
+@@ -477,6 +483,7 @@ osk_devices_call_event_handler_pointer (OskDevices  *dev,
+ 
+         Py_DECREF(ev);
+     }
++    PyGILState_Release (gstate);
+ }
+ 
+ static void
+@@ -489,6 +496,7 @@ osk_devices_call_event_handler_key (OskDevices *dev,
+                                     int         keyval
+ )
+ {
++    PyGILState_STATE gstate = PyGILState_Ensure ();
+     OskDeviceEvent *ev = new_device_event();
+     if (ev)
+     {
+@@ -504,6 +512,7 @@ osk_devices_call_event_handler_key (OskDevices *dev,
+ 
+         Py_DECREF(ev);
+     }
++    PyGILState_Release (gstate);
+ }
+ 
+ static int
+diff --git a/Onboard/osk/osk_util.c b/Onboard/osk/osk_util.c
+index 54f6248..7005895 100644
+--- a/Onboard/osk/osk_util.c
++++ b/Onboard/osk/osk_util.c
+@@ -1162,6 +1162,32 @@ osk_util_set_window_state (PyObject *self, PyObject *args,
+     Py_RETURN_NONE;
+ }
+ 
++static PyObject *
++osk_util_set_input_focus (PyObject *self, PyObject *args)
++{
++    OskUtil *util = (OskUtil*) self;
++    Display *display = get_x_display (util);
++    unsigned long xid;
++    OskXErrorTrap trap;
++
++    if (!PyArg_ParseTuple (args, "k:set_input_focus", &xid))
++        return NULL;
++    if (!display)
++    {
++        PyErr_SetString (PyExc_RuntimeError, "setting input focus requires X11");
++        return NULL;
++    }
++    osk_x_error_trap_push (&trap, display);
++    XSetInputFocus (display, (Window) xid, RevertToPointerRoot, CurrentTime);
++    XFlush (display);
++    if (osk_x_error_trap_pop (&trap))
++    {
++        PyErr_SetString (PyExc_RuntimeError, "failed to set X11 input focus");
++        return NULL;
++    }
++    Py_RETURN_NONE;
++}
++
+ static PyObject *
+ osk_util_set_above (PyObject *self, PyObject *args)
+ {
+@@ -1319,6 +1345,9 @@ static PyMethodDef osk_util_methods[] = {
+     { "set_accept_focus",
+        osk_util_set_accept_focus,
+         METH_VARARGS, NULL },
++    { "set_input_focus",
++       osk_util_set_input_focus,
++        METH_VARARGS, NULL },
+     { "raise_window",
+        osk_util_raise_window,
+         METH_VARARGS, NULL },
+diff --git a/Onboard/settings.py b/Onboard/settings.py
+index e935a86..ddd77ef 100644
+--- a/Onboard/settings.py
++++ b/Onboard/settings.py
+@@ -704,6 +704,11 @@ class Settings(DialogBuilder):
+         config.modeless_gksu = widget.get_active()
+ 
+     def on_xembed_onboard_toggled(self, widget):
++        # LoadUI() connects .ui signals immediately, so set_active() during
++        # __init__ would otherwise rewrite embedded-keyboard-command without
++        # any user interaction.
++        if not self._ui_initialized:
++            return
+         config.enable_gss_embedding(widget.get_active())
+ 
+     def on_show_tooltips_toggled(self, widget):
+diff --git a/data/org.onboard.gschema.xml b/data/org.onboard.gschema.xml
+index 132c384..1bdb5bc 100644
+--- a/data/org.onboard.gschema.xml
++++ b/data/org.onboard.gschema.xml
+@@ -336,7 +336,7 @@ delayed-stroke: generate key-press and key-release on button-release, there is n
+             <description>Delay in seconds between generated key-strokes when inserting word suggestions or snippets. Mainly meant to work around key-stroke losses in Firefox and other Gtk-2 applications. Has no effect on Gtk-3 applications.</description>
+         </key>
+         <key name="popup-duration" type="d">
+-            <default>0.06</default>
++            <default>0.2</default>
+             <summary>Popup duration</summary>
+             <description>Affects how long a key popup stays open.</description>
+         </key>
+diff --git a/settings.ui b/settings.ui
+index 7de8ebd..f480433 100644
+--- a/settings.ui
++++ b/settings.ui
+@@ -321,7 +321,7 @@
+       </row>
+       <row>
+         <col id="0">2</col>
+-        <col id="1">Appsettings.ui (Unity, KDE)</col>
++        <col id="1">AppIndicator (Unity, KDE)</col>
+       </row>
+     </data>
+   </object>
+diff --git a/setup.py b/setup.py
+index d6b276f..73cae92 100755
+--- a/setup.py
++++ b/setup.py
+@@ -221,7 +221,8 @@ class Extension_osk(Extension):
+                                "-Wsign-compare",
+                                "-Wdeclaration-after-statement"],
+ 
+-                           **pkgconfig('gtk4-x11', 'x11', 'xi', 'xtst', 'xkbfile',
++                           **pkgconfig('gtk4-x11', 'x11', 'xext', 'xi', 'xtst',
++                                       'xkbfile',
+                                        'wayland-client', 'xkbcommon',
+                                        'dconf', 'libcanberra', 'hunspell',
+                                        'libudev')
