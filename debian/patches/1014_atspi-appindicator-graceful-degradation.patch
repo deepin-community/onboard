@@ -1,0 +1,259 @@
+Description: Disable AT-SPI features gracefully when the accessibility bus is dead.
+Author: lichenggang <lichenggang@uniontech.com>
+Forwarded: not-needed
+Last-Update: 2026-12-01
+Comment:
+ libatspi aborts the whole process from C (g_error in _atspi_bus) when
+ the accessibility bus cannot be reached, e.g. when at-spi-bus-launcher
+ left a stale socket behind (observed on deepin 25 with a stale
+ /run/user/*/at-spi/bus_0). Python cannot catch that, so probe the bus
+ via org.a11y.Bus.GetAddress + a Gio connection before touching
+ libatspi and skip event listener and key-synth registration when the
+ probe fails; word suggestions and AT-SPI based auto-show then keep
+ working with XTest instead of crashing onboard at startup.
+ .
+ Also probe AyatanaAppIndicatorGlib in a throwaway child process before
+ creating the status icon: some builds of the library reference their
+ D-Bus introspection XML through a hardcoded build-time path and abort
+ (g_error) when the file is missing. When it is unusable, fall back to
+ the GTK popover menu backend instead of dying.
+--- a/Onboard/AtspiStateTracker.py
++++ b/Onboard/AtspiStateTracker.py
+@@ -28,7 +28,7 @@ _logger = logging.getLogger(__name__)
+ 
+ from Onboard.Version   import require_gi_versions
+ require_gi_versions()
+-from gi.repository import GLib
++from gi.repository import GLib, Gio
+ try:
+     from gi.repository import Atspi
+ except ImportError as e:
+@@ -41,6 +41,55 @@ from Onboard.Timer     import Timer
+ from Onboard.Config import Config
+ config = Config()
+ 
++_atspi_bus_available = None
++
++
++def atspi_bus_available():
++    """
++    Check whether the AT-SPI bus can really be reached.
++
++    libatspi aborts the whole process from C (g_error) when the
++    accessibility bus is unreachable, e.g. when at-spi-bus-launcher
++    left a stale socket behind. Python cannot catch that, so probe the
++    bus through Gio first and disable the AT-SPI based features
++    gracefully when the probe fails.
++    """
++    global _atspi_bus_available
++
++    if _atspi_bus_available is not None:
++        return _atspi_bus_available
++
++    _atspi_bus_available = False
++
++    if "Atspi" not in globals():
++        return False
++
++    try:
++        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
++        reply = bus.call_sync("org.a11y.Bus",
++                              "/org/a11y/bus",
++                              "org.a11y.Bus",
++                              "GetAddress",
++                              None, None,
++                              Gio.DBusCallFlags.NONE,
++                              3000, None)
++        address = reply.unpack()[0]
++        if not address:
++            raise ValueError("empty accessibility bus address")
++
++        connection = Gio.DBusConnection.new_for_address_sync(
++            address,
++            Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT |
++            Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
++            None, None)
++        connection.close_sync(None)
++        _atspi_bus_available = True
++    except Exception as ex:
++        _logger.warning("Accessibility bus unavailable ({}); "
++                        "AT-SPI features are disabled".format(ex))
++
++    return _atspi_bus_available
++
+ 
+ class CachedAccessible:
+     def __init__(self, accessible):
+@@ -690,6 +739,9 @@ class AtspiStateTracker(EventSource):
+         if "Atspi" not in globals():
+             return
+ 
++        if register and not atspi_bus_available():
++            return
++
+         if self._focus_listeners_registered != register:
+ 
+             if register:
+@@ -722,6 +774,9 @@ class AtspiStateTracker(EventSource):
+         if "Atspi" not in globals():
+             return
+ 
++        if register and not atspi_bus_available():
++            return
++
+         if self._text_listeners_registered != register:
+             if register:
+                 self.atspi_connect("_listener_text_changed",
+@@ -743,6 +798,9 @@ class AtspiStateTracker(EventSource):
+         if "Atspi" not in globals():
+             return
+ 
++        if register and not atspi_bus_available():
++            return
++
+         if self._keystroke_listeners_registered != register:
+             modifier_masks = range(16)
+ 
+@@ -782,6 +840,9 @@ class AtspiStateTracker(EventSource):
+         Creates a new event listener for each event, since this seems
+         to be the only way to allow reliable deregistering of events.
+         """
++        if not atspi_bus_available():
++            return
++
+         if hasattr(self, attribute):
+             listener = getattr(self, attribute)
+         else:
+--- a/Onboard/Indicator.py
++++ b/Onboard/Indicator.py
+@@ -46,6 +46,7 @@ indicator functionality.
+ from __future__ import division, print_function, unicode_literals
+ 
+ import os
++import sys
+ import subprocess
+ 
+ from Onboard.Version import require_gi_versions
+@@ -63,6 +64,61 @@ _logger = logging.getLogger("Indicator")
+ from Onboard.Config import Config
+ config = Config()
+ 
++_appindicator_usable = None
++
++
++def appindicator_usable():
++    """
++    Check whether AyatanaAppIndicatorGlib can be instantiated at all.
++
++    Some builds of libayatana-appindicator-glib reference their D-Bus
++    introspection XML through a hardcoded build-time path and abort the
++    whole process from C (g_error) when that file is missing. Python
++    cannot catch that, so instantiate the indicator once in a throwaway
++    child process and remember whether it survived.
++    """
++    global _appindicator_usable
++
++    if _appindicator_usable is not None:
++        return _appindicator_usable
++
++    _appindicator_usable = False
++
++    code = (
++        "import gi\n"
++        "gi.require_version('AyatanaAppIndicatorGlib', '2.0')\n"
++        "from gi.repository import AyatanaAppIndicatorGlib as A\n"
++        "ind = A.Indicator.new('onboard-indicator-probe', 'onboard',\n"
++        "                      A.IndicatorCategory.APPLICATION_STATUS)\n"
++        "ind.set_status(A.IndicatorStatus.PASSIVE)\n"
++    )
++
++    try:
++        null_fd = os.open(os.devnull, os.O_RDWR)
++        pid = os.fork()
++        if pid == 0:                      # pragma: no cover - child
++            try:
++                os.dup2(null_fd, 1)
++                os.dup2(null_fd, 2)
++                os.execve(sys.executable,
++                          [sys.executable, "-c", code],
++                          dict(os.environ))
++            finally:
++                os._exit(127)
++
++        _, status = os.waitpid(pid, 0)
++        os.close(null_fd)
++        _appindicator_usable = \
++            os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
++    except Exception:
++        _appindicator_usable = False
++
++    if not _appindicator_usable:
++        _logger.warning("AyatanaAppIndicatorGlib is not usable here, "
++                        "falling back to the GTK popover menu")
++
++    return _appindicator_usable
++
+ 
+ class ContextMenu(GObject.GObject):
+     """
+@@ -495,6 +551,10 @@ class BackendAppIndicator(BackendBase):
+             raise RuntimeError(ex)
+         self._appindicator_module = AppIndicator
+ 
++        if not appindicator_usable():
++            raise RuntimeError("AyatanaAppIndicatorGlib cannot be "
++                               "instantiated on this system")
++
+         icon_name, icon_theme_path = self._resolve_icon()
+ 
+         if icon_theme_path:
+--- a/Onboard/Keyboard.py
++++ b/Onboard/Keyboard.py
+@@ -57,6 +57,7 @@ from Onboard.AutoHide              import AutoHide
+ from Onboard.WordSuggestions       import WordSuggestions
+ from Onboard.canonical_equivalents import canonical_equivalents
+ from Onboard.CharacterPalette      import CharacterPalettePanel
++from Onboard.AtspiStateTracker     import atspi_bus_available
+ from Onboard                       import WaylandUtils
+ 
+ import Onboard.osk as osk
+@@ -282,18 +283,18 @@ class KeySynthAtspi(KeySynthVirtkey):
+         super(KeySynthAtspi, self).__init__(keyboard, vk)
+ 
+     def press_keycode(self, keycode):
+-        if "Atspi" not in globals():
++        if "Atspi" not in globals() or not atspi_bus_available():
+             return
+         self._delay_keypress()
+         Atspi.generate_keyboard_event(keycode, "", Atspi.KeySynthType.PRESS)
+ 
+     def release_keycode(self, keycode):
+-        if "Atspi" not in globals():
++        if "Atspi" not in globals() or not atspi_bus_available():
+             return
+         Atspi.generate_keyboard_event(keycode, "", Atspi.KeySynthType.RELEASE)
+ 
+     def press_key_string(self, string):
+-        if "Atspi" not in globals():
++        if "Atspi" not in globals() or not atspi_bus_available():
+             return
+         Atspi.generate_keyboard_event(0, string, Atspi.KeySynthType.STRING)
+ 
+@@ -346,6 +347,17 @@ class TextChangerKeyStroke(TextChanger):
+         else:
+             key_synth_candidates = [key_synth_id]
+ 
++        if not atspi_bus_available():
++            if key_synth_id == KeySynthEnum.ATSPI:
++                _logger.warning("Key-synth 'AT-SPI' unavailable "
++                                "(accessibility bus not reachable), "
++                                "falling back to XTest")
++                key_synth_candidates = [KeySynthEnum.XTEST,
++                                        KeySynthEnum.UINPUT]
++            key_synth_candidates = [id_ for id_
++                                    in key_synth_candidates
++                                    if id_ != KeySynthEnum.ATSPI]
++
+         _logger.debug("Key-synth candidates: {}"
+                       .format(key_synth_candidates))
+ 
