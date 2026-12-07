@@ -16,3 +16,6 @@ Ensure-Python-GIL-handling-in-event-handlers.patch
 Switch-to-using-PyUnicode_AsWideCharString.patch
 0017-osk-don-t-redefine-bool-and-use-the-standard-one-ins.patch
 1012_hide-osk-error-symbol.patch
+1013_gtk4-port.patch
+1014_atspi-appindicator-graceful-degradation.patch
+1015_gtk4-port-regression-fixes.patch
