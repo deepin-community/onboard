@@ -1,0 +1,2494 @@
+Description: Fix regressions found while reviewing the GTK4 port.
+Author: lichenggang <lichenggang@uniontech.com>
+Forwarded: not-needed
+Last-Update: 2026-12-07
+Comment:
+ Follow-up fixes on top of 1013/1014:
+ .
+ * Keyboard: use LAUNCHER_ARCTICA_GREETER (the 1.4.4 Unity rename was
+   ported incompletely); every key press raised AttributeError, so Onboard
+   could not type at all. Also fix is_first_layer_active(), which passed
+   the whole layer-id dict and forced a full relayout on every release.
+ * Focus: DDE/KWin activates the keyboard on click even with WM_HINTS
+   input=False, so XTest keys went to Onboard instead of the user's text
+   field. Re-apply the X11 hints after GTK maps the window, mark the map
+   with _NET_WM_USER_TIME=0, and give the input focus back to the
+   previously focused window on every press.
+ * TouchInput: rename the shadowed local "id" in _on_touch_event(), which
+   raised UnboundLocalError on every GTK4 touch sequence.
+ * XEmbed: add set_xembed_info() (_XEMBED_INFO typed with the _XEMBED_INFO
+   atom, version/map flag) and fix XEMBED_EMBEDDED_NOTIFY to carry
+   detail=0, data1=embedder window and data2=version, mapping the client
+   before notifying it. Refresh the map flag whenever the embedded window
+   is hidden or shown again.
+ * Indicator: run the SNI Activate filter's UI callback through
+   GLib.idle_add (GDBus filters run on a worker thread). Host PopoverMenu
+   in dedicated Gtk.MenuButton widgets rather than ordinary Gtk.Window
+   parents; a hidden keyboard uses a temporary 1x1 window containing the
+   same host. X11 can use the pointer, while Wayland positioning uses the
+   SNI activation coordinates and layer-shell instead of X11 queries.
+ * AT-SPI: use a cancellable single-flight worker with a GLib main-context
+   timeout and idle completion callback. Cache accepted results for 30
+   seconds with a monotonic clock, reject late generations, and drive
+   listener registration and key-synth fallback/recovery from callbacks.
+   Owner cleanup and application shutdown cancel subscriptions and probes
+   without joining the worker or allowing another one to accumulate.
+ * Tests: cover asynchronous probe success/failure, timeout cancellation,
+   single-flight and stale callbacks, listener/key-synth recovery, SNI
+   coordinate dispatch, real Gtk.MenuButton popover mapping, and Wayland
+   layer-shell anchor selection.
+ * WindowUtils: resolve the GdkSurface through Gtk.Widget.get_native() so
+   popups/dwell/touch handles on plain widgets stop raising AttributeError;
+   convert X11 device pixels to GTK logical pixels at the X boundary, which
+   previously doubled the saved window geometry at GDK_SCALE=2.
+ * KbdWindow: base implementations for the monitor callbacks used by
+   KbdPlugWindow, real X11 workareas for docking, logical layer-shell
+   exclusive zones, restored floating anchors.
+ * osk_devices: hold the GIL around the XI2 event handlers again (the port
+   had reverted the Ensure-Python-GIL-handling fix).
+ * LayoutLoaderSVG: fall back to the generic SVG id when an ANSI physical
+   layout remap target is missing, which dropped Enter/backslash/left Shift
+   from all shipped layouts.
+ * Appearance: restore the previous colour-state rules so hovered and
+   pressed keys keep their theme colours, and dim insensitive keys again.
+ * TouchInput/XInput: dispatch pressed pointer motion (no GestureDrag
+   exists) and poll the root pointer through osk.Util instead of passing
+   GdkX11's xlib.Display wrapper to ctypes.
+ * Bound the AT-SPI bus probe (observer/cancellable argument order fixed),
+   fix the popup-duration default, the mangled status-icon-provider label,
+   and the initial xembed toggle side effect.
+ .
+---
+--- a/Onboard/Appearance.py
++++ b/Onboard/Appearance.py
+@@ -474,10 +474,11 @@ class ColorScheme(object):
+         """
+ 
+         if state is None:
+-            state = key.get_state()
+-            if "insensitive" in state:
+-                state["insensitive"] = not key.sensitive
+-                del state["sensitive"]
++            state = dict(key.get_state())
++            # get_state() reports the positive "sensitive" flag; the colour
++            # rules match the negative "insensitive" state.
++            if "sensitive" in state:
++                state["insensitive"] = not state.pop("sensitive")
+ 
+         rgb = None
+         opacity = None
+@@ -697,15 +698,11 @@ class ColorScheme(object):
+                 rgba = colors["locked"]
+             elif state.get("active"):
+                 rgba = colors["active"]
+-            elif state.get("hover"):
+-                rgba = colors["hover"]
+             else:
+                 rgba = colors["fill"]
+ 
+         elif element == "stroke":
+             rgba == colors["stroke"]
+-            if state.get("hover"):
+-                rgba = colors["hover"]
+         elif element == "label":
+ 
+             if key.is_correction_key():
+@@ -713,9 +710,6 @@ class ColorScheme(object):
+             else:
+                 rgba = colors["label"]
+ 
+-            if state.get("hover"):
+-                rgba = colors["hover"]
+-                
+             # dim label color for insensitive keys
+             if state.get("insensitive"):
+                 rgba = self._get_insensitive_color(key, state, element)
+@@ -1466,17 +1460,12 @@ class KeyColor(Color):
+             default = value  # "don't care", always match unspecified states
+ 
+             if element == "fill" and \
+-               attr in ["active", "locked", "pressed", "scanned", "hover"] and \
++               attr in ["active", "locked", "pressed", "scanned"] and \
+                not attr in self.state:
+                 default = False   # consider unspecified states to be False
+ 
+             if (element == "label" or element == "secondary-label") and \
+-               attr in [ "insensitive", "pressed", "hover"] and \
+-               not attr in self.state:
+-                default = False   # consider unspecified states to be False
+-                
+-            if (element == "stroke") and \
+-               attr in [ "hover", "pressed" ] and \
++               attr in ["insensitive"] and \
+                not attr in self.state:
+                 default = False   # consider unspecified states to be False
+ 
+--- a/Onboard/AtspiStateTracker.py
++++ b/Onboard/AtspiStateTracker.py
+@@ -22,6 +22,7 @@
+ from __future__ import division, print_function, unicode_literals
+ 
+ import os
++import threading
+ import time
+ import logging
+ _logger = logging.getLogger(__name__)
+@@ -41,54 +42,203 @@ from Onboard.Timer     import Timer
+ from Onboard.Config import Config
+ config = Config()
+ 
+-_atspi_bus_available = None
++_ATSPI_BUS_RETRY_INTERVAL = 30.0
++_ATSPI_BUS_PROBE_TIMEOUT = 2500
+ 
+ 
+-def atspi_bus_available():
++class AtspiBusProbe:
+     """
+-    Check whether the AT-SPI bus can really be reached.
++    Single-flight, asynchronous probe for the accessibility bus.
+ 
+-    libatspi aborts the whole process from C (g_error) when the
+-    accessibility bus is unreachable, e.g. when at-spi-bus-launcher
+-    left a stale socket behind. Python cannot catch that, so probe the
+-    bus through Gio first and disable the AT-SPI based features
+-    gracefully when the probe fails.
++    Only the GLib main context changes the cached result or notifies
++    listeners. The worker merely performs the blocking Gio calls and posts
++    its result back. A timed-out worker is cancelled and must still post
++    completion before another worker may start, so even a C call that
++    ignores cancellation cannot cause an accumulating thread pool.
+     """
+-    global _atspi_bus_available
+ 
+-    if _atspi_bus_available is not None:
+-        return _atspi_bus_available
++    def __init__(self):
++        self._available = None
++        self._checked_at = 0.0
++        self._generation = 0
++        self._worker = None
++        self._cancellable = None
++        self._timeout_id = None
++        self._timed_out = False
++        self._listeners = []
++        self._shutdown = False
++
++    def available(self, force=False):
++        """Return the current safe answer and start an asynchronous probe."""
++        if self._shutdown:
++            return False
++
++        now = time.monotonic()
++        if not force and self._available is not None and \
++           now - self._checked_at < _ATSPI_BUS_RETRY_INTERVAL:
++            return self._available
++
++        # Never use a stale success to enter libatspi: an unreachable bus
++        # makes that library abort the process from C.
++        self._available = False
++        self._start()
++        return False
++
++    def add_listener(self, callback):
++        if not self._shutdown and callback not in self._listeners:
++            self._listeners.append(callback)
++
++    def remove_listener(self, callback):
++        self._listeners = [listener for listener in self._listeners
++                           if listener != callback]
++
++    def _start(self):
++        if self._shutdown or self._worker is not None:
++            return
+ 
+-    _atspi_bus_available = False
++        self._generation += 1
++        generation = self._generation
++        self._timed_out = False
++        self._cancellable = Gio.Cancellable()
++        self._worker = threading.Thread(
++            target=self._probe,
++            args=(generation, self._cancellable), daemon=True)
++        self._timeout_id = GLib.timeout_add(
++            _ATSPI_BUS_PROBE_TIMEOUT, self._on_timeout, generation)
++        try:
++            self._worker.start()
++        except Exception as ex:
++            self._remove_timeout()
++            self._worker = None
++            self._cancellable = None
++            self._available = False
++            self._checked_at = time.monotonic()
++            _logger.warning("Failed to start accessibility bus probe: %s", ex)
++            self._notify(False)
++
++    def _probe(self, generation, cancellable):
++        connection = None
++        result = False
++        try:
++            bus = Gio.bus_get_sync(Gio.BusType.SESSION, cancellable)
++            reply = bus.call_sync("org.a11y.Bus",
++                                  "/org/a11y/bus",
++                                  "org.a11y.Bus",
++                                  "GetAddress",
++                                  None, None,
++                                  Gio.DBusCallFlags.NONE,
++                                  3000, cancellable)
++            address = reply.unpack()[0]
++            if not address:
++                raise ValueError("empty accessibility bus address")
++
++            connection = Gio.DBusConnection.new_for_address_sync(
++                address,
++                Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT |
++                Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
++                None, cancellable)
++            result = True
++        except Exception as ex:
++            result = ex
++        finally:
++            if connection is not None:
++                try:
++                    connection.close_sync(cancellable)
++                except Exception as ex:
++                    if result is True:
++                        result = ex
++            GLib.idle_add(self._on_worker_done, generation, result)
++
++    def _remove_timeout(self):
++        if self._timeout_id is not None:
++            GLib.source_remove(self._timeout_id)
++            self._timeout_id = None
++
++    def _on_timeout(self, generation):
++        if generation != self._generation or self._worker is None or \
++           self._timed_out:
++            return GLib.SOURCE_REMOVE
++
++        self._timeout_id = None
++        self._timed_out = True
++        self._cancellable.cancel()
++        self._available = False
++        self._checked_at = time.monotonic()
++        _logger.warning("Accessibility bus probe timed out; "
++                        "AT-SPI features are disabled")
++        self._notify(False)
++        return GLib.SOURCE_REMOVE
++
++    def _on_worker_done(self, generation, result):
++        if generation != self._generation:
++            return GLib.SOURCE_REMOVE
++
++        self._remove_timeout()
++        self._worker = None
++        self._cancellable = None
++        timed_out = self._timed_out
++        self._timed_out = False
++
++        if self._shutdown or timed_out:
++            return GLib.SOURCE_REMOVE
++
++        self._available = result is True
++        self._checked_at = time.monotonic()
++        if not self._available:
++            _logger.warning("Accessibility bus unavailable ({}); "
++                            "AT-SPI features are disabled".format(result))
++        self._notify(self._available)
++        return GLib.SOURCE_REMOVE
+ 
++    def _notify(self, available):
++        if self._shutdown:
++            return
++        for callback in tuple(self._listeners):
++            try:
++                callback(available)
++            except Exception as ex:
++                _logger.warning("Accessibility bus callback failed: %s", ex)
++
++    def shutdown(self):
++        """Cancel the current probe without waiting for its worker."""
++        if self._shutdown:
++            return
++        self._shutdown = True
++        self._available = False
++        self._listeners = []
++        self._remove_timeout()
++        self._timed_out = True
++        if self._cancellable is not None:
++            self._cancellable.cancel()
++
++
++_atspi_bus_probe = AtspiBusProbe()
++
++
++def atspi_bus_available(force=False):
++    """
++    Check the cached AT-SPI bus state without blocking the GTK main loop.
++
++    An expired or forced check starts the shared asynchronous probe and
++    conservatively returns False until its main-context callback accepts a
++    successful result. This keeps libatspi from being called with a stale
++    success while the bus may have disappeared.
++    """
+     if "Atspi" not in globals():
+         return False
++    return _atspi_bus_probe.available(force)
+ 
+-    try:
+-        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+-        reply = bus.call_sync("org.a11y.Bus",
+-                              "/org/a11y/bus",
+-                              "org.a11y.Bus",
+-                              "GetAddress",
+-                              None, None,
+-                              Gio.DBusCallFlags.NONE,
+-                              3000, None)
+-        address = reply.unpack()[0]
+-        if not address:
+-            raise ValueError("empty accessibility bus address")
+-
+-        connection = Gio.DBusConnection.new_for_address_sync(
+-            address,
+-            Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT |
+-            Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+-            None, None)
+-        connection.close_sync(None)
+-        _atspi_bus_available = True
+-    except Exception as ex:
+-        _logger.warning("Accessibility bus unavailable ({}); "
+-                        "AT-SPI features are disabled".format(ex))
+ 
+-    return _atspi_bus_available
++def add_atspi_bus_listener(callback):
++    _atspi_bus_probe.add_listener(callback)
++
++
++def remove_atspi_bus_listener(callback):
++    _atspi_bus_probe.remove_listener(callback)
++
++
++def shutdown_atspi_bus_probe():
++    _atspi_bus_probe.shutdown()
+ 
+ 
+ class CachedAccessible:
+@@ -701,11 +851,99 @@ class AtspiStateTracker(EventSource):
+         EventSource.__init__(self, self._event_names)
+ 
+         self._frozen = False
++        self._retry_timer_id = None
++        self._retry_desired = False
++        self._bus_watch_timer_id = None
++        self._atspi_probe_active = True
++        add_atspi_bus_listener(self._on_atspi_bus_probe)
+ 
+     def cleanup(self):
++        self._atspi_probe_active = False
++        remove_atspi_bus_listener(self._on_atspi_bus_probe)
++        self._retry_desired = False
++        self._cancel_atspi_retry()
++        self._cancel_bus_watch()
+         EventSource.cleanup(self)
+         self._register_atspi_listeners(False)
+ 
++    def _cancel_atspi_retry(self):
++        if self._retry_timer_id:
++            GLib.source_remove(self._retry_timer_id)
++            self._retry_timer_id = None
++
++    def _cancel_bus_watch(self):
++        if self._bus_watch_timer_id:
++            GLib.source_remove(self._bus_watch_timer_id)
++            self._bus_watch_timer_id = None
++
++    def _on_atspi_bus_probe(self, available):
++        if not self._atspi_probe_active:
++            return
++
++        if not self.has_listeners(self._event_names):
++            self._retry_desired = False
++            self._cancel_atspi_retry()
++            self._cancel_bus_watch()
++            return
++
++        if available:
++            self._cancel_atspi_retry()
++            if self._retry_desired:
++                self._retry_desired = False
++                _logger.info("Accessibility bus is available again, "
++                             "registering AT-SPI listeners")
++                self._update_listeners()
++            self._schedule_bus_watch()
++        else:
++            self._cancel_bus_watch()
++            # Do not call libatspi on a dead bus; drop the registration
++            # flags and re-register once the retry probe succeeds.
++            self._focus_listeners_registered = False
++            self._text_listeners_registered = False
++            self._keystroke_listeners_registered = False
++            self._schedule_atspi_retry()
++
++    def _schedule_atspi_retry(self):
++        """
++        The a11y bus may come up after Onboard started. Keep probing and
++        register the listeners as soon as it becomes reachable.
++        """
++        self._retry_desired = True
++        if self._retry_timer_id or not self._atspi_probe_active:
++            return
++        self._retry_timer_id = GLib.timeout_add_seconds(
++            int(_ATSPI_BUS_RETRY_INTERVAL), self._retry_atspi_bus)
++
++    def _retry_atspi_bus(self):
++        self._retry_timer_id = None
++        if not self._retry_desired or not self._atspi_probe_active:
++            return GLib.SOURCE_REMOVE
++        if not self.has_listeners(self._event_names):
++            self._retry_desired = False
++            return GLib.SOURCE_REMOVE
++
++        # Registration is driven by _on_atspi_bus_probe(). Keep a timer as
++        # a backstop in case a cancelled worker cannot deliver another one.
++        atspi_bus_available(force=True)
++        self._schedule_atspi_retry()
++        return GLib.SOURCE_REMOVE
++
++    def _schedule_bus_watch(self):
++        """Health-check a bus we successfully registered listeners on."""
++        if self._bus_watch_timer_id or not self._atspi_probe_active:
++            return
++        self._bus_watch_timer_id = GLib.timeout_add_seconds(
++            int(_ATSPI_BUS_RETRY_INTERVAL), self._watch_atspi_bus)
++
++    def _watch_atspi_bus(self):
++        self._bus_watch_timer_id = None
++        if not self._atspi_probe_active:
++            return GLib.SOURCE_REMOVE
++
++        atspi_bus_available(force=True)
++        self._schedule_bus_watch()
++        return GLib.SOURCE_REMOVE
++
+     def connect(self, event_name, callback):
+         EventSource.connect(self, event_name, callback)
+         self._update_listeners()
+@@ -740,6 +978,7 @@ class AtspiStateTracker(EventSource):
+             return
+ 
+         if register and not atspi_bus_available():
++            self._schedule_atspi_retry()
+             return
+ 
+         if self._focus_listeners_registered != register:
+@@ -769,12 +1008,15 @@ class AtspiStateTracker(EventSource):
+                     EventSource.disconnect(self, name, getattr(self, handler))
+ 
+             self._focus_listeners_registered = register
++            if register:
++                self._schedule_bus_watch()
+ 
+     def _register_atspi_text_listeners(self, register):
+         if "Atspi" not in globals():
+             return
+ 
+         if register and not atspi_bus_available():
++            self._schedule_atspi_retry()
+             return
+ 
+         if self._text_listeners_registered != register:
+@@ -799,6 +1041,7 @@ class AtspiStateTracker(EventSource):
+             return
+ 
+         if register and not atspi_bus_available():
++            self._schedule_atspi_retry()
+             return
+ 
+         if self._keystroke_listeners_registered != register:
+--- a/Onboard/IconPalette.py
++++ b/Onboard/IconPalette.py
+@@ -95,7 +95,18 @@ class IconPalette(WindowRectPersist, Win
+         self._is_layer_shell = False
+ 
+         self.drawing_area = Gtk.DrawingArea()
+-        self.set_child(self.drawing_area)
++        self._popover_host = Gtk.MenuButton()
++        self._popover_host.set_has_frame(False)
++        self._popover_host.set_always_show_arrow(False)
++        self._popover_host.set_can_target(False)
++        self._popover_host.set_focusable(False)
++        self._popover_host.set_size_request(1, 1)
++        self._popover_host.set_halign(Gtk.Align.START)
++        self._popover_host.set_valign(Gtk.Align.START)
++        overlay = Gtk.Overlay()
++        overlay.set_child(self.drawing_area)
++        overlay.add_overlay(self._popover_host)
++        self.set_child(overlay)
+         self.drawing_area.set_draw_func(self._on_draw)
+         self.drawing_area.connect("resize", self._on_resize)
+ 
+@@ -177,6 +188,9 @@ class IconPalette(WindowRectPersist, Win
+     def get_menu(self):
+         return self._menu
+ 
++    def get_popover_host(self):
++        return self._popover_host
++
+     def _on_resize(self, drawing_area, width, height):
+         self._refresh_window_rect()
+ 
+@@ -277,7 +291,7 @@ class IconPalette(WindowRectPersist, Win
+             gesture, Gdk.EventType.BUTTON_PRESS, (x, y), button)
+ 
+         if event.event and event.event.triggers_context_menu():
+-            self._menu.popup(event.button, event.get_time())
++            self._menu.popup(event.button, event.get_time(), parent=self)
+             return
+ 
+         if button == Gdk.BUTTON_PRIMARY:
+--- a/Onboard/Indicator.py
++++ b/Onboard/Indicator.py
+@@ -46,7 +46,9 @@ indicator functionality.
+ from __future__ import division, print_function, unicode_literals
+ 
+ import os
++import signal
+ import sys
++import time
+ import subprocess
+ 
+ from Onboard.Version import require_gi_versions
+@@ -62,8 +64,17 @@ import logging
+ _logger = logging.getLogger("Indicator")
+ 
+ from Onboard.Config import Config
++from Onboard import osk
+ config = Config()
+ 
++# libayatana-appindicator-glib exports the menu and the action group on the
++# same D-Bus object and requires every menu item action to live in the
++# "indicator." namespace (see app_indicator_set_menu()'s documentation). The
++# GSimpleActionGroup itself keeps the bare action names ("show", ...),
++# which is also what set_secondary_activate_target() looks up.
++ACTION_PREFIX = "indicator."
++ACTION_GROUP_PREFIX = ACTION_PREFIX[:-1]
++
+ _appindicator_usable = None
+ 
+ 
+@@ -106,10 +117,24 @@ def appindicator_usable():
+             finally:
+                 os._exit(127)
+ 
+-        _, status = os.waitpid(pid, 0)
++        # Never block startup forever if the probe child gets stuck in
++        # D-Bus/library initialization.
++        status = None
++        deadline = time.time() + 5.0
++        while True:
++            wpid, wstatus = os.waitpid(pid, os.WNOHANG)
++            if wpid == pid:
++                status = wstatus
++                break
++            if time.time() >= deadline:   # pragma: no cover - stuck library
++                os.kill(pid, signal.SIGKILL)
++                os.waitpid(pid, 0)
++                break
++            time.sleep(0.05)
+         os.close(null_fd)
+-        _appindicator_usable = \
+-            os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
++        _appindicator_usable = bool(
++            status is not None and os.WIFEXITED(status) and
++            os.WEXITSTATUS(status) == 0)
+     except Exception:
+         _appindicator_usable = False
+ 
+@@ -194,40 +219,172 @@ class ContextMenu(GObject.GObject):
+ 
+         section = Gio.Menu()
+         self._show_item = Gio.MenuItem.new(self._show_label,
+-                                           "onboard.show")
++                                           ACTION_PREFIX + "show")
+         section.append_item(self._show_item)
+ 
+         if not config.lockdown.disable_preferences:
+             # Translators: label of a menu item. It used to be stock item
+             # STOCK_PREFERENCES until Gtk 3.10 deprecated those.
+-            section.append(_("_Preferences"), "onboard.settings")
++            section.append(_("_Preferences"), ACTION_PREFIX + "settings")
+         menu.append_section(None, section)
+ 
+         section = Gio.Menu()
+-        section.append(_("_Help"), "onboard.help")
++        section.append(_("_Help"), ACTION_PREFIX + "help")
+ 
+         if not config.lockdown.disable_quit:
+             # Translators: label of a menu item. It used to be stock item
+             # STOCK_QUIT until Gtk 3.10 deprecated those.
+-            section.append(_("_Quit"), "onboard.quit")
++            section.append(_("_Quit"), ACTION_PREFIX + "quit")
+         menu.append_section(None, section)
+ 
+     def popup(self, button=3, activate_time=0, data=None,
+-              menu_position_func=None):
++              menu_position_func=None, parent=None, position=None):
+         """
+-        Show the menu at the pointer.
++        Show the GTK4-native menu with a real Popover host.
+ 
+-        On the D-Bus path the StatusNotifierItem host pops the menu up by
+-        itself; this entry point is only meaningful for the GTK4-native
+-        fallback, where it opens the PopoverMenu.
++        A mapped keyboard window provides a dedicated Gtk.MenuButton. When
++        that window is hidden, a short-lived 1x1 window supplies the same
++        MenuButton host. On Wayland the anchor uses layer-shell and the
++        coordinates supplied by StatusNotifierItem; it never queries the
++        X11 global pointer.
+         """
+         popover = getattr(self, "_popover", None)
++        host = getattr(self, "_popover_host", None)
++        anchor = getattr(self, "_menu_anchor", None)
++
++        if popover is not None and \
++           (host is None or not host.get_mapped()):
++            self._on_popover_closed(popover)
++            popover = None
++            host = None
++            anchor = None
++
++        if popover is None:
++            host = None
++            anchor = None
++            if parent is not None:
++                get_host = getattr(parent, "get_popover_host", None)
++                if get_host is not None:
++                    host = get_host()
++                elif not isinstance(parent, Gtk.Window):
++                    # IconPalette and other real widgets are valid popover
++                    # parents; only plain toplevel windows need a host.
++                    host = parent
++
++            if host is None or not host.get_mapped():
++                host = self._create_menu_anchor(position)
++                anchor = self._menu_anchor
++
++            popover = Gtk.PopoverMenu.new_from_model(self._menu)
++            if isinstance(host, Gtk.MenuButton):
++                host.set_popover(popover)
++            else:
++                popover.set_parent(host)
++            host.insert_action_group(ACTION_GROUP_PREFIX, self.actions)
++            popover.connect("closed", self._on_popover_closed)
++            self._popover = popover
++            self._popover_host = host
++
++            if anchor is not None:
++                host.connect("map", self._on_menu_host_mapped)
++
++        self.update_items()
++        if host.get_mapped():
++            self._popup_host(host, popover)
++        elif anchor is not None:
++            anchor.present()
++
++    def _popup_host(self, host, popover):
++        if isinstance(host, Gtk.MenuButton):
++            host.popup()
++        else:
++            popover.popup()
++
++    def _on_menu_host_mapped(self, host):
++        popover = getattr(self, "_popover", None)
+         if popover is not None:
+             self.update_items()
+-            popover.popup()
++            self._popup_host(host, popover)
++
++    def _pointer_position(self):
++        if WaylandUtils.is_wayland():
++            return None
++        try:
++            pointer = osk.Util().get_root_pointer()
++            if pointer:
++                return int(pointer[0]), int(pointer[1])
++        except (AttributeError, RuntimeError, TypeError, ValueError):
++            pass
++        return None
++
++    def _create_menu_anchor(self, position=None):
++        """Create a temporary window containing a proper MenuButton host."""
++        window = Gtk.Window()
++        window.set_decorated(False)
++        window.set_resizable(False)
++        window.set_focusable(False)
++        window.set_can_focus(False)
++        window.set_default_size(1, 1)
++
++        host = Gtk.MenuButton()
++        host.set_has_frame(False)
++        host.set_always_show_arrow(False)
++        host.set_can_target(False)
++        host.set_focusable(False)
++        host.set_size_request(1, 1)
++        window.set_child(host)
++
++        if WaylandUtils.is_wayland():
++            if WaylandUtils.init_layer_shell(
++                    window, namespace="onboard-indicator-menu"):
++                WaylandUtils.set_layer_shell_position(window, position)
+         else:
+-            _logger.debug("ContextMenu.popup(): no GTK fallback popover; "
+-                          "the StatusNotifierItem host displays the menu")
++            if position is None:
++                position = self._pointer_position()
++
++            def apply_hints(_window):
++                try:
++                    xid = window.get_surface().get_xid()
++                    util = osk.Util()
++                    util.set_override_redirect(xid, True)
++                    util.set_accept_focus(xid, False)
++                    util.set_skip_taskbar(xid, True)
++                    util.set_window_type_hint(xid, "menu")
++                except (AttributeError, RuntimeError, TypeError,
++                        ValueError) as e:
++                    _logger.debug("menu anchor hints failed: %s", e)
++
++            def move_to_position(_window):
++                if position is None:
++                    return
++                try:
++                    xid = window.get_surface().get_xid()
++                    osk.Util().move_resize(xid, position[0], position[1],
++                                           1, 1)
++                except (AttributeError, RuntimeError, TypeError,
++                        ValueError) as e:
++                    _logger.debug("menu anchor positioning failed: %s", e)
++
++            window.connect("realize", apply_hints)
++            window.connect("map", move_to_position)
++
++        self._menu_anchor = window
++        return host
++
++    def _on_popover_closed(self, _popover):
++        popover = getattr(self, "_popover", None)
++        host = getattr(self, "_popover_host", None)
++        anchor = getattr(self, "_menu_anchor", None)
++        self._popover = None
++        self._popover_host = None
++        self._menu_anchor = None
++
++        if isinstance(host, Gtk.MenuButton):
++            host.set_popover(None)
++        elif popover is not None and popover.get_parent() is not None:
++            popover.unparent()
++        if anchor is not None:
++            anchor.destroy()
+ 
+     def update_items(self):
+         """ Reflect keyboard visibility in the show/hide menu item. """
+@@ -451,14 +608,25 @@ class _SniActivateFilter:
+             if message.get_member() != "Activate":
+                 return message
+             # Only react to our own indicator's object path. The library
+-            # registers /org/ayatana/notification/item/<id> (and legacy
+-            # /StatusNotifierItem on some versions); match on the suffix.
++            # exports it at /org/ayatana/appindicator/<id>; older builds used
++            # /org/ayatana/notification/item/<id> or /StatusNotifierItem.
+             path = message.get_path() or ""
+-            if "notification/item" not in path and \
++            if "ayatana/appindicator/" not in path and \
++               "notification/item" not in path and \
+                not path.endswith("/StatusNotifierItem"):
+                 return message
+-            _logger.debug("SNI Activate received on %s", path)
+-            self._on_activate()
++            position = None
++            body = message.get_body()
++            if body is not None:
++                coordinates = body.unpack()
++                if len(coordinates) == 2:
++                    position = (int(coordinates[0]), int(coordinates[1]))
++            _logger.debug("SNI Activate received on %s at %s", path,
++                          position)
++            # GDBus filters run on its worker thread; never touch GTK from
++            # here. Hop back to the GLib main loop first. The host-provided
++            # coordinates are the only portable menu anchor on Wayland.
++            GLib.idle_add(self._on_activate, position)
+         except Exception:
+             _logger.exception("SNI Activate filter failed")
+         return message
+@@ -488,46 +656,67 @@ class BackendGtkPopover(BackendBase):
+     def __init__(self, menu):
+         BackendBase.__init__(self, menu)
+ 
+-        self._popover = Gtk.PopoverMenu.new_from_model(
+-            menu.get_gio_menu())
+-        menu._popover = self._popover
+-        self._window = None
+-
+-        # Insert our action group under the "onboard" prefix used by the
+-        # menu model.
+-        window = self._find_window()
+-        if window is not None:
+-            self._attach(window)
++        self._popover = None
++        self._host = None
++        host = self._find_host()
++        if host is not None:
++            self._attach(host)
++
++    def _find_host(self):
++        keyboard = getattr(self._menu, "_keyboard", None)
++        if keyboard is not None:
++            get_view = getattr(keyboard, "get_main_view", None)
++            view = get_view() if get_view is not None else None
++            window = view.get_root() if view is not None else None
++            get_host = getattr(window, "get_popover_host", None)
++            if get_host is not None:
++                host = get_host()
++                if host is not None:
++                    return host
+ 
+-    def _find_window(self):
++        candidates = []
+         app = Gtk.Application.get_default()
+         if app is not None:
+             window = app.get_active_window()
+             if window is not None:
+-                return window
+-            windows = app.get_windows()
+-            if windows:
+-                return windows[0]
+-        for window in Gtk.Window.list_toplevels():
+-            return window
++                candidates.append(window)
++            candidates.extend(app.get_windows())
++        candidates.extend(Gtk.Window.list_toplevels())
++
++        for window in candidates:
++            get_host = getattr(window, "get_popover_host", None)
++            if get_host is not None:
++                host = get_host()
++                if host is not None:
++                    return host
+         return None
+ 
+-    def _attach(self, window):
+-        self._window = window
+-        self._popover.set_parent(window)
+-        window.insert_action_group("onboard", self._menu.actions)
++    def _attach(self, host):
++        self._host = host
++        self._popover = Gtk.PopoverMenu.new_from_model(
++            self._menu.get_gio_menu())
++        host.set_popover(self._popover)
++        # Insert our action group under the same prefix the menu items use;
++        # libayatana requires "indicator." on the D-Bus side, Gtk.PopoverMenu
++        # resolves the identical names locally.
++        host.insert_action_group(ACTION_GROUP_PREFIX, self._menu.actions)
++        self._menu._popover = self._popover
++        self._menu._popover_host = host
+ 
+     def set_visible(self, visible):
+-        if visible and self._window is None:
+-            window = self._find_window()
+-            if window is not None:
+-                self._attach(window)
++        if visible and self._host is None:
++            host = self._find_host()
++            if host is not None:
++                self._attach(host)
+ 
+     def cleanup(self):
+         if self._popover is not None:
+-            self._popover.unparent()
++            if self._host is not None:
++                self._host.set_popover(None)
+             self._popover = None
++            self._host = None
+             self._menu._popover = None
++            self._menu._popover_host = None
+ 
+ 
+ class BackendAppIndicator(BackendBase):
+@@ -586,7 +775,7 @@ class BackendAppIndicator(BackendBase):
+         # Keep the show/hide label fresh whenever the host reads the menu.
+         menu.update_items()
+ 
+-    def _on_indicator_activate(self, *args):
++    def _on_indicator_activate(self, position=None):
+         """
+         Callback for StatusNotifierItem Activate (left click).
+         Action depends on the "status-icon-left-click-action" setting.
+@@ -595,11 +784,19 @@ class BackendAppIndicator(BackendBase):
+            StatusIconLeftClickActionEnum.toggle:
+             self._menu.on_show_keyboard_toggle()
+         else:
+-            # No status icon widget to position against here; on the D-Bus
+-            # path the host opens the menu on its own for right click, and
+-            # for left-click-as-menu we can only emulate it through the GTK
+-            # fallback popover if one exists.
+-            self._menu.popup(1)
++            # Left click = show the menu. The SNI host only pops up the
++            # menu for right click, so create our own Gtk.PopoverMenu. Its
++            # coordinates come from the SNI request and remain meaningful
++            # on Wayland, where no X11 pointer query is available.
++            parent = None
++            keyboard = getattr(self._menu, "_keyboard", None)
++            if keyboard is not None:
++                get_view = getattr(keyboard, "get_main_view", None)
++                view = get_view() if get_view is not None else None
++                if view is not None:
++                    root = view.get_root()
++                    parent = root if root is not None else None
++            self._menu.popup(1, parent=parent, position=position)
+ 
+     def cleanup(self):
+         if getattr(self, "_activate_filter", None) is not None:
+--- a/Onboard/KbdWindow.py
++++ b/Onboard/KbdWindow.py
+@@ -94,6 +94,10 @@ class KbdWindowBase:
+         self._window_hints_initialized = False
+         self._type_hint = None
+         self._transparency_css_provider = None
++        # Last focused window that is not this keyboard; used to give the
++        # caret back after DDE/KWin focuses us on a click (it ignores
++        # WM_HINTS input=False for click-to-focus).
++        self._last_other_active_window = None
+ 
+         self._known_window_rects = []
+         self._written_window_rects = {}
+@@ -221,7 +225,22 @@ class KbdWindowBase:
+         self.check_alpha_support()
+         self.update_unrealize_options()
+ 
+-        self.set_child(self.keyboard_widget)
++        # Keep a dedicated, non-interactive Popover host inside the window.
++        # GTK4 popovers should be owned by a Gtk.MenuButton rather than
++        # parented directly to an ordinary toplevel Gtk.Window. The overlay
++        # preserves the keyboard's natural size and input behaviour.
++        self._popover_host = Gtk.MenuButton()
++        self._popover_host.set_has_frame(False)
++        self._popover_host.set_always_show_arrow(False)
++        self._popover_host.set_can_target(False)
++        self._popover_host.set_focusable(False)
++        self._popover_host.set_size_request(1, 1)
++        self._popover_host.set_halign(Gtk.Align.START)
++        self._popover_host.set_valign(Gtk.Align.START)
++        overlay = Gtk.Overlay()
++        overlay.set_child(self.keyboard_widget)
++        overlay.add_overlay(self._popover_host)
++        self.set_child(overlay)
+         self._connect_monitors()
+ 
+         _logger.debug("Leaving __init__")
+@@ -289,6 +308,14 @@ class KbdWindowBase:
+                 _logger.warning("osk.Util.%s failed: %s", method, e)
+             return False
+ 
++    def reset_monitor_workarea(self):
++        """Monitor workarea cache; KbdWindow adds the docking rebuild."""
++        self._monitor_workarea = {}
++
++    def update_docking_monitor(self):
++        """Docking is only implemented in KbdWindow; keep base callbacks safe."""
++        return False
++
+     def _on_display_items_changed(self, model, position, removed, added):
+         self._connect_monitors()
+         self.reset_monitor_workarea()
+@@ -395,8 +422,8 @@ class KbdWindowBase:
+ 
+         self.keyboard_widget.supports_alpha = self.supports_alpha
+ 
+-        _logger.debug("display changed, supports_alpha={}",
+-                      self.supports_alpha)
++        _logger.debug("display changed, supports_alpha={}"
++                      .format(self.supports_alpha))
+ 
+         # GTK4 selects the visual itself. A transparent CSS background on the
+         # window and its child replaces set_visual/override_background_color.
+@@ -445,6 +472,7 @@ class KbdWindowBase:
+         self._connect(surface, "notify::state", self._on_toplevel_state_notify)
+         self._connect(surface, "layout", self._on_surface_layout)
+         self._connect(surface, "notify::mapped", self._on_mapped_notify)
++        self._connect(self, "map", self._on_map_apply_hints)
+         self._connect(surface, "enter-monitor", self._on_surface_monitor_changed)
+         self._connect(surface, "leave-monitor", self._on_surface_monitor_changed)
+ 
+@@ -454,6 +482,7 @@ class KbdWindowBase:
+             pass
+         else:
+             self._apply_window_hints()
++            self._track_active_window()
+             set_unity_property(self)
+ 
+         if not config.xid_mode:
+@@ -486,6 +515,12 @@ class KbdWindowBase:
+                               config.quirks.get_window_type_hint(self))
+         self._type_hint = config.quirks.get_window_type_hint(self)
+         self._set_native_hint("set_accept_focus", False)
++        # GTK4 has no focus-on-map API and always writes WM_HINTS
++        # input=True while mapping, so a WM would otherwise focus the
++        # keyboard and steal the caret from the user's text field. A zero
++        # _NET_WM_USER_TIME marks the map as "not user initiated", which
++        # Mutter/KWin honour by keeping the current focus.
++        self._set_native_hint("set_x_property", "_NET_WM_USER_TIME", 0)
+         self._set_native_hint("set_above", True)
+         self._window_hints_initialized = True
+ 
+@@ -658,12 +693,32 @@ class KbdWindowBase:
+         # sync for auto-show and D-Bus even before the map signal arrives.
+         self._visible = bool(self.get_visible())
+ 
++    def _on_map_apply_hints(self, *args):
++        """Re-apply WM hints after GTK has written its own during mapping."""
++        self._apply_window_hints()
++
+     def _on_mapped_notify(self, widget, pspec=None):
+         mapped = self.get_mapped()
++        if mapped:
++            # GTK writes its own WM_HINTS while mapping; re-apply the
++            # accept-focus/user-time hints afterwards so the WM keeps the
++            # caret in the user's application and clicks don't focus the
++            # keyboard.
++            self._apply_window_hints()
+         if not mapped:
+             self._visible = False
+         else:
+             self._visible = bool(self.get_visible())
++        if config.xid_mode:
++            # XEmbed hosts read the map state from _XEMBED_INFO; keep it in
++            # sync when the keyboard is hidden/shown after embedding.
++            try:
++                from Onboard.XEmbed import set_xembed_info
++                xid = self._get_native_xid()
++                if xid is not None:
++                    set_xembed_info(xid, mapped)
++            except Exception as e:
++                _logger.warning("Could not update _XEMBED_INFO: %s", e)
+ 
+     def set_visible(self, visible):
+         # Lazily show the window for smooth startup,
+@@ -806,6 +861,10 @@ class KbdWindowBase:
+                                  self.get_dock_expand())
+         return False
+ 
++    def get_popover_host(self):
++        """Return the dedicated GTK4 host for indicator popovers."""
++        return self._popover_host
++
+     def can_move_into_view(self):
+         return not config.xid_mode and \
+            not config.has_window_decoration() and \
+@@ -852,7 +911,8 @@ class KbdWindow(KbdWindowBase, WindowRec
+         self.connect("close-request", self._on_delete_event)
+ 
+         self._osk_util.connect_root_property_notify(["_NET_WORKAREA",
+-                                                     "_NET_CURRENT_DESKTOP"],
++                                                     "_NET_CURRENT_DESKTOP",
++                                                     "_NET_ACTIVE_WINDOW"],
+                                                 self._on_root_property_notify)
+ 
+         once = CallOnce(100).enqueue  # call at most once per 100ms
+@@ -919,6 +979,40 @@ class KbdWindow(KbdWindowBase, WindowRec
+             #          window and it is brought to the current desktop anyway.
+             self._desktop_switch_count += 1
+ 
++        elif property == "_NET_ACTIVE_WINDOW":
++            self._track_active_window()
++
++    def _track_active_window(self):
++        """Remember the last focused window that isn't the keyboard."""
++        if config.xid_mode:
++            return
++        try:
++            active = self._osk_util.get_active_window()
++            xid = self._get_native_xid()
++            if active and xid and int(active) != int(xid):
++                self._last_other_active_window = int(active)
++        except (AttributeError, RuntimeError, TypeError, ValueError):
++            pass
++
++    def restore_input_focus(self):
++        """
++        Give the X input focus back to the application the user was typing
++        in. DDE/KWin activates the keyboard on click even with WM_HINTS
++        input=False, which would otherwise deliver XTest keys to Onboard.
++        """
++        if config.xid_mode:
++            return
++        previous = self._last_other_active_window
++        if not previous:
++            return
++        try:
++            xid = self._get_native_xid()
++            active = self._osk_util.get_active_window()
++            if xid and active and int(active) == int(xid):
++                self._osk_util.set_input_focus(previous)
++        except (AttributeError, RuntimeError, TypeError, ValueError):
++            pass
++
+     def _on_map_event(self, user_data):
+         pass
+ 
+@@ -1585,6 +1679,11 @@ class KbdWindow(KbdWindowBase, WindowRec
+             if not enable:
+                 WaylandUtils.set_exclusive_zone(self, 0)
+                 WaylandUtils.clear_anchors(self)
++                if not config.is_docking_enabled():
++                    # Back to the floating keyboard: keep the same
++                    # bottom/left/right anchoring used at startup, otherwise
++                    # the surface stays unanchored and cannot be moved.
++                    WaylandUtils.set_anchor_bottom(self, expand=True)
+                 self._current_struts = None
+                 return
+             rect = self.get_dock_rect()
+@@ -1592,8 +1691,9 @@ class KbdWindow(KbdWindowBase, WindowRec
+                 WaylandUtils.set_anchor_bottom(self, expand=expand)
+             else:     # Top
+                 WaylandUtils.set_anchor_top(self, expand=expand)
+-            scale = config.window_scaling_factor or 1.0
+-            WaylandUtils.set_exclusive_zone(self, int(rect.h * scale))
++            # gtk-layer-shell's exclusive zone is in surface-local (logical)
++            # units, the same units as rect.h; do not scale it.
++            WaylandUtils.set_exclusive_zone(self, max(1, int(round(rect.h))))
+             self._current_struts = ("layer-shell", rect.h, edge, expand)
+             return
+ 
+@@ -1800,15 +1900,19 @@ class KbdWindow(KbdWindowBase, WindowRec
+             return self.get_rootwin_rect()
+         monitor_index = min(max(0, int(monitor_index)), len(monitors) - 1)
+         monitor = monitors[monitor_index]
+-        # GTK4 removed Gdk.Monitor.get_workarea(). X11 workarea is exposed
+-        # by the native helper (which also handles strut feedback). Keep a
+-        # geometry fallback so docking remains usable on other backends.
+-        try:
+-            area = self._osk_util.get_monitor_workarea(monitor_index)
+-        except AttributeError:
+-            g = monitor.get_geometry()
+-            area = (g.x, g.y, g.width, g.height)
+-        return Rect(*area)
++        # Gdk.Monitor.get_workarea() was removed in GTK4, but the X11
++        # backend's monitor object still implements it and returns the
++        # _NET_WORKAREA-adjusted rectangle in logical pixels. Fall back to
++        # the full monitor geometry on compositors without workareas.
++        get_workarea = getattr(monitor, "get_workarea", None)
++        if get_workarea is not None:
++            try:
++                wa = get_workarea()
++                return Rect(wa.x, wa.y, wa.width, wa.height)
++            except (AttributeError, TypeError):
++                pass
++        g = monitor.get_geometry()
++        return Rect(g.x, g.y, g.width, g.height)
+ 
+     @staticmethod
+     def get_rootwin_rect():
+@@ -1864,6 +1968,15 @@ class KbdPlugWindow(KbdWindowBase, Windo
+             raise RuntimeError(
+                 "XEmbed mode requires an X11 GdkSurface in GTK4; "
+                 "the current display has no native X11 window")
++        # Gtk.Plug used to set _XEMBED_INFO implicitly; without it hosts
++        # (arctica-greeter, gnome-screensaver) don't treat the window as an
++        # XEmbed client. The XEMBED message/focus half is handled by the
++        # embedder helper.
++        try:
++            from Onboard.XEmbed import set_xembed_info
++            set_xembed_info(self.get_id(), True)
++        except Exception as e:
++            _logger.warning("Could not set _XEMBED_INFO: %s", e)
+         self.present()
+ 
+     def _on_configure_event(self, widget=None, event=None):
+--- a/Onboard/Keyboard.py
++++ b/Onboard/Keyboard.py
+@@ -57,7 +57,9 @@ from Onboard.AutoHide              impor
+ from Onboard.WordSuggestions       import WordSuggestions
+ from Onboard.canonical_equivalents import canonical_equivalents
+ from Onboard.CharacterPalette      import CharacterPalettePanel
+-from Onboard.AtspiStateTracker     import atspi_bus_available
++from Onboard.AtspiStateTracker     import (atspi_bus_available,
++                                           add_atspi_bus_listener,
++                                           remove_atspi_bus_listener)
+ from Onboard                       import WaylandUtils
+ 
+ import Onboard.osk as osk
+@@ -325,9 +327,38 @@ class TextChangerKeyStroke(TextChanger):
+ 
+         self._key_synth_virtkey = KeySynthVirtkey(keyboard, vk)
+         self._key_synth_atspi = KeySynthAtspi(keyboard, vk)
++        self._atspi_retry_timer_id = None
++        self._atspi_probe_active = True
++        add_atspi_bus_listener(self._on_atspi_bus_probe)
+ 
+         self._update_key_synth()
+ 
++    def _schedule_atspi_retry(self):
++        """Re-evaluate the key-synth once a late a11y bus shows up."""
++        if self._atspi_retry_timer_id or not self._atspi_probe_active:
++            return
++        self._atspi_retry_timer_id = GLib.timeout_add_seconds(
++            30, self._retry_atspi_key_synth)
++
++    def _retry_atspi_key_synth(self):
++        self._atspi_retry_timer_id = None
++        if self.keyboard is None or not self._atspi_probe_active:
++            return GLib.SOURCE_REMOVE
++
++        atspi_bus_available(force=True)
++        self._schedule_atspi_retry()
++        return GLib.SOURCE_REMOVE
++
++    def _on_atspi_bus_probe(self, available):
++        if not self._atspi_probe_active or self.keyboard is None:
++            return
++        if self._atspi_retry_timer_id:
++            GLib.source_remove(self._atspi_retry_timer_id)
++            self._atspi_retry_timer_id = None
++        _logger.info("Accessibility bus availability changed to %s; "
++                     "re-evaluating the key-synth", available)
++        self._update_key_synth()
++
+     def _update_key_synth(self):
+         key_synth_id = KeySynthEnum(config.keyboard.key_synth)
+         if key_synth_id == KeySynthEnum.AUTO:
+@@ -357,6 +388,7 @@ class TextChangerKeyStroke(TextChanger):
+             key_synth_candidates = [id_ for id_
+                                     in key_synth_candidates
+                                     if id_ != KeySynthEnum.ATSPI]
++            self._schedule_atspi_retry()
+ 
+         _logger.debug("Key-synth candidates: {}"
+                       .format(key_synth_candidates))
+@@ -425,6 +457,9 @@ class TextChangerKeyStroke(TextChanger):
+         self._key_synth = key_synth
+ 
+     def cleanup(self):
++        self._atspi_probe_active = False
++        remove_atspi_bus_listener(self._on_atspi_bus_probe)
++
+         # Somehow keyboard objects don't get released
+         # when switching layouts, there are still
+         # excess references/memory leaks somewhere.
+@@ -437,6 +472,9 @@ class TextChangerKeyStroke(TextChanger):
+         if self._key_synth_atspi:
+             self._key_synth_atspi.cleanup()
+             self._key_synth_atspi = None
++        if self._atspi_retry_timer_id:
++            GLib.source_remove(self._atspi_retry_timer_id)
++            self._atspi_retry_timer_id = None
+ 
+         TextChanger.cleanup(self)
+ 
+@@ -1130,7 +1168,8 @@ class Keyboard(WordSuggestions):
+                 self._active_layer_ids[parent_layer_id] = layer_id
+ 
+     def is_first_layer_active(self, parent_layer_id=None):
+-        return self.is_first_layer_id(self._active_layer_ids, parent_layer_id)
++        return self.is_first_layer_id(self.get_active_layer_id(parent_layer_id),
++                                      parent_layer_id)
+ 
+     def _init_active_layers(self):
+         """
+@@ -1901,7 +1940,7 @@ class Keyboard(WordSuggestions):
+         """
+         Activate the first layer if key allows it.
+         """
+-        if not self.is_first_layer_active() != 0 and \
++        if not self.is_first_layer_active() and \
+            not self._layer_locked:
+ 
+             unlatch = key.can_unlatch_layer()
+@@ -2221,7 +2260,7 @@ class Keyboard(WordSuggestions):
+ 
+             # Unity-greeter gets return stuck on login again in Zesty.
+             # -> sent key-down/key-up on release
+-            if config.launched_by == config.LAUNCHER_UNITY_GREETER:
++            if config.launched_by == config.LAUNCHER_ARCTICA_GREETER:
+                 action = KeyCommon.DELAYED_STROKE_ACTION
+ 
+         return action
+--- a/Onboard/KeyboardPopups.py
++++ b/Onboard/KeyboardPopups.py
+@@ -497,10 +497,12 @@ class LayoutPopup(KeyboardPopupDrawable,
+     def _on_destroy_event(self, user_data):
+         self.cleanup()
+ 
+-    def on_enter_notify(self, controller, x, y):
++    # Called both by the GTK4 motion controller (controller, x, y) and by
++    # InputEventSource (widget, event); accept either signature.
++    def on_enter_notify(self, controller, x=None, y=None):
+         self.stop_close_timer()
+ 
+-    def on_leave_notify(self, controller):
++    def on_leave_notify(self, controller, *args):
+         self.start_close_timer()
+ 
+     def on_input_sequence_begin(self, sequence):
+--- a/Onboard/KeyboardWidget.py
++++ b/Onboard/KeyboardWidget.py
+@@ -1062,6 +1062,15 @@ class KeyboardWidget(Gtk.DrawingArea, Wi
+ 
+     def on_input_sequence_begin(self, sequence):
+         """ Button press/touch begin """
++        # DDE/KWin activates the keyboard on click even though its
++        # WM_HINTS say input=False. Hand the X input focus back to the
++        # application the user was typing in before we synthesize keys.
++        window = self.get_kbd_window()
++        if window is not None:
++            restore = getattr(window, "restore_input_focus", None)
++            if restore is not None:
++                restore()
++
+         self.keyboard.on_activity_detected()
+ 
+         self.stop_click_polling()
+@@ -1543,7 +1552,9 @@ class KeyboardWidget(Gtk.DrawingArea, Wi
+         return True
+         
+     def get_kbd_window(self):
+-        return self.get_parent()
++        # The indicator's Popover host lives in a Gtk.Overlay between this
++        # widget and its toplevel, so the root is the stable window accessor.
++        return self.get_root()
+ 
+     def can_draw_frame(self):
+         """ Overload for LayoutView """
+--- a/Onboard/LayoutLoaderSVG.py
++++ b/Onboard/LayoutLoaderSVG.py
+@@ -456,6 +456,12 @@ class LayoutLoaderSVG:
+                 # try svg_id first, if there is one
+                 if key.svg_id != key.id:
+                     svg_node = svg_nodes.get(key.svg_id)
++                    if svg_node is None:
++                        # Physical-layout remaps (e.g. RTRN -> RTRN_ansi)
++                        # may point at ids a theme doesn't provide. Never
++                        # drop a key just because the special geometry is
++                        # missing; fall back to the generic id.
++                        svg_node = svg_nodes.get(key.id)
+                 else:
+                     # then the regular id
+                     svg_node = svg_nodes.get(key.id)
+--- a/Onboard/TouchInput.py
++++ b/Onboard/TouchInput.py
+@@ -357,6 +357,7 @@ class InputEventSource(EventSource, XIDe
+         EventSource.emit(self, "button-release", adapted)
+ 
+     def _on_gtk_stylus_down(self, gesture, x, y):
++        self._stylus_active = True
+         adapted = self._new_gtk_event(gesture, Gdk.EventType.BUTTON_PRESS,
+                                       (x, y), gesture.get_current_button() or 1)
+         self._on_button_press_event(self, adapted)
+@@ -367,6 +368,7 @@ class InputEventSource(EventSource, XIDe
+         self._on_motion_event(self, adapted)
+ 
+     def _on_gtk_stylus_up(self, gesture, x, y):
++        self._stylus_active = False
+         adapted = self._new_gtk_event(gesture, Gdk.EventType.BUTTON_RELEASE,
+                                       (x, y), gesture.get_current_button() or 1)
+         self._on_button_release_event(self, adapted)
+@@ -389,9 +391,11 @@ class InputEventSource(EventSource, XIDe
+         self._on_leave_notify(self, adapted)
+ 
+     def _on_gtk_motion(self, controller, x, y):
+-        # GestureDrag owns pressed pointer/stylus motion and touch sequences.
+-        # Only dispatch unpressed motion here to avoid duplicate key updates.
+-        if controller.get_current_event_state() & BUTTON123_MASK:
++        # Keep pressed pointer motion flowing: there is no Gtk.GestureDrag in
++        # the GTK4 controller set, and drag-selection/window dragging depend
++        # on it. Stylus motion is delivered by GestureStylus; skip the
++        # duplicate from EventControllerMotion while a pen is down.
++        if self._stylus_active:
+             return
+         adapted = self._new_gtk_event(controller, Gdk.EventType.MOTION_NOTIFY,
+                                       (x, y))
+@@ -703,6 +707,7 @@ class TouchInput(InputEventSource):
+ 
+         self._last_event_was_touch = False
+         self._last_sequence_time = 0
++        self._stylus_active = False
+ 
+         self._gesture = NO_GESTURE
+         self._gesture_begin_point = (0, 0)
+@@ -855,32 +860,32 @@ class TouchInput(InputEventSource):
+ 
+         touch = event.touch if hasattr(event, "touch") else event
+         if getattr(event, "controller", None) is not None and touch.sequence:
+-            key = id(touch.sequence)
++            sequence_key = id(touch.sequence)
+             if event_type == Gdk.EventType.TOUCH_BEGIN or \
+-               key not in self._gtk_touch_sequence_ids:
++               sequence_key not in self._gtk_touch_sequence_ids:
+                 sequence_id = self._next_gtk_touch_sequence_id
+                 self._next_gtk_touch_sequence_id += 1
+-                self._gtk_touch_sequence_ids[key] = sequence_id
++                self._gtk_touch_sequence_ids[sequence_key] = sequence_id
+             else:
+-                sequence_id = self._gtk_touch_sequence_ids[key]
+-            id = str(sequence_id)
++                sequence_id = self._gtk_touch_sequence_ids[sequence_key]
++            sequence_id_str = str(sequence_id)
+             if event_type in (Gdk.EventType.TOUCH_END,
+                               Gdk.EventType.TOUCH_CANCEL):
+-                self._gtk_touch_sequence_ids.pop(key, None)
++                self._gtk_touch_sequence_ids.pop(sequence_key, None)
+         else:
+-            id = str(touch.sequence)
++            sequence_id_str = str(touch.sequence)
+         self._last_event_was_touch = True
+ 
+         if event_type == Gdk.EventType.TOUCH_BEGIN:
+             sequence = InputSequence()
+-            sequence.init_from_touch_event(touch, id)
++            sequence.init_from_touch_event(touch, sequence_id_str)
+             if len(self._input_sequences) == 0:
+                 sequence.primary = True
+ 
+             self._input_sequence_begin(sequence)
+ 
+         elif event_type == Gdk.EventType.TOUCH_UPDATE:
+-            sequence = self._input_sequences.get(id)
++            sequence = self._input_sequences.get(sequence_id_str)
+             if not sequence is None:
+                 sequence.point       = (touch.x, touch.y)
+                 sequence.root_point  = (touch.x_root, touch.y_root)
+@@ -896,7 +901,7 @@ class TouchInput(InputEventSource):
+             elif event_type == Gdk.EventType.TOUCH_CANCEL:
+                 pass
+ 
+-            sequence = self._input_sequences.get(id)
++            sequence = self._input_sequences.get(sequence_id_str)
+             if not sequence is None:
+                 sequence.time = event.get_time()
+                 self._input_sequence_end(sequence)
+--- a/Onboard/WindowUtils.py
++++ b/Onboard/WindowUtils.py
+@@ -50,9 +50,37 @@ def _get_osk_util():
+     return _osk_util
+ 
+ 
++def _get_widget_surface(widget):
++    """
++    Return the GdkSurface backing a widget.
++
++    Gtk.Window implements Gtk.Native directly, plain widgets (e.g. the
++    KeyboardWidget/LayoutView drawing areas) only expose the nearest native
++    ancestor through Gtk.Widget.get_native(). Using get_surface() blindly
++    made every popup/dwell/touch-handle coordinate conversion raise
++    AttributeError.
++    """
++    get_surface = getattr(widget, "get_surface", None)
++    if get_surface is not None:
++        return get_surface()
++    get_native = getattr(widget, "get_native", None)
++    if get_native is not None:
++        native = get_native()
++        if native is not None:
++            return native.get_surface()
++    return None
++
++
++def _get_scale_factor(widget):
++    try:
++        return int(widget.get_scale_factor()) or 1
++    except (AttributeError, TypeError, ValueError):
++        return 1
++
++
+ def get_native_xid(window):
+     """ Return the X11 window ID for a realized GTK4 window. """
+-    surface = window.get_surface()
++    surface = _get_widget_surface(window)
+     if surface and hasattr(surface, "get_xid"):
+         return surface.get_xid()
+     return None
+@@ -60,8 +88,14 @@ def get_native_xid(window):
+ 
+ def _apply_pending_geometry(window, *_args):
+     rect = getattr(window, "_onboard_pending_geometry", None)
+-    if rect is not None and get_native_xid(window):
+-        _get_osk_util().move_resize(window.get_surface().get_xid(), *rect)
++    if rect is not None:
++        xid = get_native_xid(window)
++        if xid:
++            scale = _get_scale_factor(window)
++            x, y, w, h = rect
++            _get_osk_util().move_resize(
++                xid, int(round(x * scale)), int(round(y * scale)),
++                max(1, int(round(w * scale))), max(1, int(round(h * scale))))
+ 
+ 
+ def _remember_geometry(window, x, y, w, h):
+@@ -72,10 +106,22 @@ def _remember_geometry(window, x, y, w,
+ 
+ 
+ def get_window_geometry(window):
+-    """ Return root coordinates and the native size of a GTK4 window. """
++    """
++    Return root coordinates and the size of a GTK4 window.
++
++    The values are in GTK logical pixels. X11 reports device pixels, so the
++    scale factor is applied at the X boundary here and in move_resize_window.
++    """
+     xid = get_native_xid(window)
+     if xid:
+-        return _get_osk_util().get_window_geometry(xid)
++        x, y, w, h = _get_osk_util().get_window_geometry(xid)
++        scale = _get_scale_factor(window)
++        if scale != 1:
++            x = int(round(x / scale))
++            y = int(round(y / scale))
++            w = int(round(w / scale))
++            h = int(round(h / scale))
++        return x, y, w, h
+ 
+     rect = getattr(window, "_onboard_pending_geometry", None)
+     if rect is not None:
+@@ -99,7 +145,10 @@ def move_resize_window(window, x, y, w,
+     window.set_default_size(w, h)
+     xid = get_native_xid(window)
+     if xid:
+-        _get_osk_util().move_resize(xid, int(x), int(y), w, h)
++        scale = _get_scale_factor(window)
++        _get_osk_util().move_resize(
++            xid, int(round(x * scale)), int(round(y * scale)),
++            max(1, int(round(w * scale))), max(1, int(round(h * scale))))
+ 
+ 
+ def move_window(window, x, y):
+@@ -786,12 +835,7 @@ class WindowRectTracker:
+         return Gtk.Widget.get_scale_factor(self)
+ 
+     def _apply_window_scaling_factor(self, values):
+-        """ Keep the legacy override-redirect X11 scaling compensation. """
+-        if self._override_redirect:
+-            scale = self.get_scale_factor()
+-            if scale:
+-                scale = 1.0 / scale
+-                values = (values[0] * scale, values[1] * scale)
++        """ Compatibility hook; geometry is normalized to logical pixels. """
+         return values
+ 
+     def get_screen_orientation(self):
+@@ -1082,8 +1126,11 @@ def canvas_to_root_window_point(window,
+ 
+ def get_monitor_dimensions(window):
+     """ Return logical and physical dimensions of the current monitor. """
+-    display = window.get_display()
+-    surface = window.get_surface()
++    display = getattr(window, "get_display", lambda: None)()
++    if display is None:
++        from gi.repository import Gdk
++        display = Gdk.Display.get_default()
++    surface = _get_widget_surface(window)
+     monitor = None
+     if display and surface:
+         monitor = display.get_monitor_at_surface(surface)
+--- a/Onboard/XEmbed.py
++++ b/Onboard/XEmbed.py
+@@ -13,7 +13,7 @@
+ 
+ import ctypes
+ from ctypes import POINTER, Structure, Union, c_char, c_char_p
+-from ctypes import c_int, c_long, c_short, c_uint, c_ulong, c_void_p
++from ctypes import c_int, c_long, c_short, c_ubyte, c_uint, c_ulong, c_void_p
+ 
+ from gi.repository import GLib
+ 
+@@ -73,11 +73,37 @@ class _Xlib:
+             display, window, c_uint, c_uint]
+         self.lib.XInternAtom.argtypes = [display, c_char_p, c_int]
+         self.lib.XInternAtom.restype = c_ulong
++        self.lib.XChangeProperty.argtypes = [
++            display, window, c_ulong, c_ulong, c_int, c_int,
++            POINTER(c_ubyte), c_int]
++        self.lib.XChangeProperty.restype = c_int
+         self.lib.XSendEvent.argtypes = [
+             display, window, c_int, c_long, POINTER(_XEvent)]
+         self.lib.XFlush.argtypes = [display]
+ 
+ 
++def set_xembed_info(xid, mapped=True):
++    """
++    Advertise an X11 window as an XEmbed client (what Gtk.Plug did
++    implicitly). XEmbed hosts read the protocol version and map flag from
++    _XEMBED_INFO: the property's type is the _XEMBED_INFO atom itself and
++    the data is two CARD32 values [XEMBED_VERSION, flags].
++    """
++    xlib = _Xlib()
++    display = xlib.lib.XOpenDisplay(None)
++    if not display:
++        raise RuntimeError("cannot open X display for _XEMBED_INFO")
++    try:
++        xembed_atom = xlib.lib.XInternAtom(display, b"_XEMBED_INFO", False)
++        data = (c_ulong * 2)(XEMBED_VERSION, 1 if mapped else 0)
++        xlib.lib.XChangeProperty(
++            display, c_ulong(int(xid)), xembed_atom, xembed_atom, 32, 0,
++            ctypes.cast(data, POINTER(c_ubyte)), 2)
++        xlib.lib.XFlush(display)
++    finally:
++        xlib.lib.XCloseDisplay(display)
++
++
+ class XEmbedSocket:
+     """
+     An XEmbed socket placed over a GTK4 widget's native toplevel surface.
+@@ -153,7 +179,7 @@ class XEmbedSocket:
+         self._xlib.lib.XFlush(self._display)
+         return True
+ 
+-    def _send_message(self, client_xid, message, detail=0):
++    def _send_message(self, client_xid, message, detail=0, data1=0, data2=0):
+         event = _XEvent()
+         event.xclient.type = 33  # ClientMessage
+         event.xclient.display = self._display
+@@ -163,7 +189,8 @@ class XEmbedSocket:
+         event.xclient.data.l[0] = 0  # CurrentTime
+         event.xclient.data.l[1] = message
+         event.xclient.data.l[2] = detail
+-        event.xclient.data.l[3] = XEMBED_VERSION
++        event.xclient.data.l[3] = data1
++        event.xclient.data.l[4] = data2
+         event.xclient.send_event = True
+         self._xlib.lib.XSendEvent(
+             self._display, client_xid, False, 0, ctypes.byref(event))
+@@ -184,9 +211,13 @@ class XEmbedSocket:
+             self._display, client_xid, self.xid, 0, 0)
+         self._xlib.lib.XResizeWindow(
+             self._display, client_xid, width, height)
+-        self._send_message(client_xid, XEMBED_EMBEDDED_NOTIFY, self.xid)
+-        self._send_message(client_xid, XEMBED_WINDOW_ACTIVATE)
++        # XEmbed: reparent and map the client before notifying it.
++        # EMBEDDED_NOTIFY carries detail=0, data1=embedder window and
++        # data2=protocol version.
+         self._xlib.lib.XMapWindow(self._display, client_xid)
++        self._send_message(client_xid, XEMBED_EMBEDDED_NOTIFY, 0,
++                           self.xid, XEMBED_VERSION)
++        self._send_message(client_xid, XEMBED_WINDOW_ACTIVATE)
+         self._xlib.lib.XFlush(self._display)
+ 
+         if self.on_embedded:
+--- a/Onboard/XInput.py
++++ b/Onboard/XInput.py
+@@ -21,8 +21,6 @@ from __future__ import division, print_f
+ 
+ import sys
+ import copy
+-import ctypes
+-import ctypes.util
+ 
+ from Onboard.Version        import require_gi_versions
+ require_gi_versions()
+@@ -37,54 +35,25 @@ import logging
+ _logger = logging.getLogger(__name__)
+ 
+ 
++_osk_util = None
++
++
+ def get_root_pointer():
+     """
+-    Poll the X11 root pointer without GDK3's removed root-window API.
++    Poll the X11 root pointer through the native helper.
+ 
+     Returns (x, y, modifier/button state), or None on non-X11 displays. X11
+     button bits have the same values as Gdk.ModifierType.BUTTON[123]_MASK.
+-    This intentionally uses GTK's existing Display connection.
++    The previous ctypes implementation passed GdkX11's xlib.Display wrapper
++    to XQueryPointer and raised ArgumentError on every call.
+     """
+-    display = Gdk.Display.get_default()
+-    if display is None or not hasattr(display, "get_xdisplay"):
+-        return None
+-
+-    global _x11
+-    if _x11 is None:
+-        library = ctypes.util.find_library("X11")
+-        if not library:
+-            return None
+-        _x11 = ctypes.CDLL(library)
+-        _x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+-        _x11.XDefaultRootWindow.restype = ctypes.c_ulong
+-        _x11.XQueryPointer.argtypes = [
+-            ctypes.c_void_p, ctypes.c_ulong,
+-            ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+-            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+-            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+-            ctypes.POINTER(ctypes.c_uint)]
+-        _x11.XQueryPointer.restype = ctypes.c_int
+-
+-    root_return = ctypes.c_ulong()
+-    child_return = ctypes.c_ulong()
+-    root_x = ctypes.c_int()
+-    root_y = ctypes.c_int()
+-    win_x = ctypes.c_int()
+-    win_y = ctypes.c_int()
+-    mask = ctypes.c_uint()
+-    root = _x11.XDefaultRootWindow(display.get_xdisplay())
+-    if not _x11.XQueryPointer(display.get_xdisplay(), root,
+-                              ctypes.byref(root_return),
+-                              ctypes.byref(child_return),
+-                              ctypes.byref(root_x), ctypes.byref(root_y),
+-                              ctypes.byref(win_x), ctypes.byref(win_y),
+-                              ctypes.byref(mask)):
++    global _osk_util
++    try:
++        if _osk_util is None:
++            _osk_util = osk.Util()
++        return _osk_util.get_root_pointer()
++    except (AttributeError, RuntimeError, OSError):
+         return None
+-    return root_x.value, root_y.value, mask.value
+-
+-
+-_x11 = None
+-
+ 
+ class XIEventType:
+     """ enum of XInput events """
+--- a/Onboard/osk/osk_devices.c
++++ b/Onboard/osk/osk_devices.c
+@@ -423,6 +423,10 @@ osk_devices_call_event_handler_device (O
+                                        int         source_id
+ )
+ {
++    /* This runs from a raw GLib source without the GIL; keep the whole
++     * handler (including Py_DECREF) protected like the downstream
++     * Ensure-Python-GIL-handling-in-event-handlers.patch does. */
++    PyGILState_STATE gstate = PyGILState_Ensure ();
+     OskDeviceEvent *ev = new_device_event();
+     if (ev)
+     {
+@@ -436,6 +440,7 @@ osk_devices_call_event_handler_device (O
+ 
+         Py_DECREF(ev);
+     }
++    PyGILState_Release (gstate);
+ }
+ 
+ static void
+@@ -455,6 +460,7 @@ osk_devices_call_event_handler_pointer (
+                                         unsigned int time
+ )
+ {
++    PyGILState_STATE gstate = PyGILState_Ensure ();
+     OskDeviceEvent *ev = new_device_event();
+     if (ev)
+     {
+@@ -477,6 +483,7 @@ osk_devices_call_event_handler_pointer (
+ 
+         Py_DECREF(ev);
+     }
++    PyGILState_Release (gstate);
+ }
+ 
+ static void
+@@ -489,6 +496,7 @@ osk_devices_call_event_handler_key (OskD
+                                     int         keyval
+ )
+ {
++    PyGILState_STATE gstate = PyGILState_Ensure ();
+     OskDeviceEvent *ev = new_device_event();
+     if (ev)
+     {
+@@ -504,6 +512,7 @@ osk_devices_call_event_handler_key (OskD
+ 
+         Py_DECREF(ev);
+     }
++    PyGILState_Release (gstate);
+ }
+ 
+ static int
+--- a/Onboard/osk/osk_util.c
++++ b/Onboard/osk/osk_util.c
+@@ -1163,6 +1163,32 @@ osk_util_set_window_state (PyObject *sel
+ }
+ 
+ static PyObject *
++osk_util_set_input_focus (PyObject *self, PyObject *args)
++{
++    OskUtil *util = (OskUtil*) self;
++    Display *display = get_x_display (util);
++    unsigned long xid;
++    OskXErrorTrap trap;
++
++    if (!PyArg_ParseTuple (args, "k:set_input_focus", &xid))
++        return NULL;
++    if (!display)
++    {
++        PyErr_SetString (PyExc_RuntimeError, "setting input focus requires X11");
++        return NULL;
++    }
++    osk_x_error_trap_push (&trap, display);
++    XSetInputFocus (display, (Window) xid, RevertToPointerRoot, CurrentTime);
++    XFlush (display);
++    if (osk_x_error_trap_pop (&trap))
++    {
++        PyErr_SetString (PyExc_RuntimeError, "failed to set X11 input focus");
++        return NULL;
++    }
++    Py_RETURN_NONE;
++}
++
++static PyObject *
+ osk_util_set_above (PyObject *self, PyObject *args)
+ {
+     return osk_util_set_window_state (self, args, "set_above",
+@@ -1319,6 +1345,9 @@ static PyMethodDef osk_util_methods[] =
+     { "set_accept_focus",
+        osk_util_set_accept_focus,
+         METH_VARARGS, NULL },
++    { "set_input_focus",
++       osk_util_set_input_focus,
++        METH_VARARGS, NULL },
+     { "raise_window",
+        osk_util_raise_window,
+         METH_VARARGS, NULL },
+--- a/Onboard/settings.py
++++ b/Onboard/settings.py
+@@ -704,6 +704,11 @@ class Settings(DialogBuilder):
+         config.modeless_gksu = widget.get_active()
+ 
+     def on_xembed_onboard_toggled(self, widget):
++        # LoadUI() connects .ui signals immediately, so set_active() during
++        # __init__ would otherwise rewrite embedded-keyboard-command without
++        # any user interaction.
++        if not self._ui_initialized:
++            return
+         config.enable_gss_embedding(widget.get_active())
+ 
+     def on_show_tooltips_toggled(self, widget):
+--- /dev/null
++++ b/Onboard/test/test_atspi_recovery.py
+@@ -0,0 +1,513 @@
++#!/usr/bin/python3
++
++# Copyright © 2026 Onboard contributors
++#
++# This file is part of Onboard.
++#
++# Onboard is free software; you can redistribute it and/or modify
++# it under the terms of the GNU General Public License as published by
++# the Free Software Foundation; either version 3 of the License, or
++# (at your option) any later version.
++
++"""Runtime disconnect/recovery tests for the AT-SPI and SNI helpers."""
++
++import sys
++import unittest
++from unittest import mock
++
++import gi
++gi.require_version("Gio", "2.0")
++gi.require_version("Gtk", "4.0")
++from gi.repository import Gio, GLib, Gtk
++
++import Onboard.AtspiStateTracker  # noqa: F401  (registers module)
++import Onboard.Keyboard           # noqa: F401
++import Onboard.Indicator          # noqa: F401
++
++atspi = sys.modules["Onboard.AtspiStateTracker"]
++kbdmod = sys.modules["Onboard.Keyboard"]
++indicator = sys.modules["Onboard.Indicator"]
++
++
++class _FakeThread:
++    def __init__(self, target, args, daemon):
++        self.target = target
++        self.args = args
++        self.daemon = daemon
++        self.started = False
++
++    def start(self):
++        self.started = True
++
++    def join(self, timeout=None):
++        raise AssertionError("the GTK main thread must never join a probe")
++
++
++class _ProbeHarness:
++    """Deterministic GLib/worker scheduling for AtspiBusProbe tests."""
++
++    def __init__(self):
++        self.threads = []
++        self.timeouts = {}
++        self.idles = []
++        self._timeout_id = 0
++        self._patchers = [
++            mock.patch.object(atspi.threading, "Thread",
++                              side_effect=self._new_thread),
++            mock.patch.object(atspi.GLib, "timeout_add",
++                              side_effect=self._timeout_add),
++            mock.patch.object(atspi.GLib, "source_remove",
++                              side_effect=self._source_remove),
++            mock.patch.object(atspi.GLib, "idle_add",
++                              side_effect=self._idle_add),
++        ]
++
++    def __enter__(self):
++        for patcher in self._patchers:
++            patcher.start()
++        return self
++
++    def __exit__(self, *args):
++        for patcher in reversed(self._patchers):
++            patcher.stop()
++
++    def _new_thread(self, target, args, daemon):
++        thread = _FakeThread(target, args, daemon)
++        self.threads.append(thread)
++        return thread
++
++    def _timeout_add(self, interval, callback, *args):
++        self._timeout_id += 1
++        self.timeouts[self._timeout_id] = (callback, args)
++        return self._timeout_id
++
++    def _source_remove(self, source_id):
++        self.timeouts.pop(source_id, None)
++
++    def _idle_add(self, callback, *args):
++        self.idles.append((callback, args))
++
++    def complete_worker(self, index=0):
++        thread = self.threads[index]
++        self.assert_started(thread)
++        thread.target(*thread.args)
++        self.dispatch_idles()
++
++    @staticmethod
++    def assert_started(thread):
++        if not thread.started:
++            raise AssertionError("probe worker was not started")
++
++    def dispatch_idles(self):
++        idles, self.idles = self.idles, []
++        for callback, args in idles:
++            callback(*args)
++
++    def fire_timeout(self, source_id=None):
++        if source_id is None:
++            source_id = next(iter(self.timeouts))
++        callback, args = self.timeouts.pop(source_id)
++        callback(*args)
++
++
++class TestAtspiBusProbe(unittest.TestCase):
++    @staticmethod
++    def _successful_bus():
++        reply = mock.Mock()
++        reply.unpack.return_value = ("unix:path=/tmp/at-spi-bus",)
++        bus = mock.Mock()
++        bus.call_sync.return_value = reply
++        return bus
++
++    def test_success_is_async_cached_and_single_flight(self):
++        probe = atspi.AtspiBusProbe()
++        listener = mock.Mock()
++        probe.add_listener(listener)
++        connection = mock.Mock()
++
++        with _ProbeHarness() as harness:
++            with mock.patch.object(atspi.Gio, "bus_get_sync",
++                                   return_value=self._successful_bus()):
++                with mock.patch.object(atspi.Gio, "DBusConnection") as dbus:
++                    dbus.new_for_address_sync.return_value = connection
++                    self.assertFalse(probe.available())
++                    self.assertFalse(probe.available())
++                    self.assertFalse(probe.available(force=True))
++                    self.assertEqual(1, len(harness.threads))
++                    listener.assert_not_called()
++                    cancellable = probe._cancellable
++
++                    harness.complete_worker()
++
++                    listener.assert_called_once_with(True)
++                    self.assertTrue(probe.available())
++                    self.assertEqual(1, len(harness.threads))
++                    connection.close_sync.assert_called_once_with(cancellable)
++                    self.assertIs(
++                        dbus.new_for_address_sync.call_args.args[3],
++                        cancellable)
++
++    def test_failure_cache_starts_at_async_completion(self):
++        probe = atspi.AtspiBusProbe()
++        now = [100.0]
++        with _ProbeHarness() as harness:
++            with mock.patch.object(atspi.time, "monotonic",
++                                   side_effect=lambda: now[0]):
++                with mock.patch.object(atspi.Gio, "bus_get_sync",
++                                       side_effect=RuntimeError("bus down")):
++                    self.assertFalse(probe.available())
++                    now[0] = 107.0
++                    harness.complete_worker()
++                    self.assertEqual(107.0, probe._checked_at)
++
++                    now[0] += atspi._ATSPI_BUS_RETRY_INTERVAL - 0.1
++                    self.assertFalse(probe.available())
++                    self.assertEqual(1, len(harness.threads))
++                    now[0] += 0.2
++                    self.assertFalse(probe.available())
++                    self.assertEqual(2, len(harness.threads))
++
++    def test_timeout_cancels_and_ignores_late_success(self):
++        probe = atspi.AtspiBusProbe()
++        listener = mock.Mock()
++        probe.add_listener(listener)
++        with _ProbeHarness() as harness:
++            with mock.patch.object(atspi.Gio, "bus_get_sync",
++                                   return_value=self._successful_bus()):
++                with mock.patch.object(atspi.Gio, "DBusConnection") as dbus:
++                    dbus.new_for_address_sync.return_value = mock.Mock()
++                    self.assertFalse(probe.available())
++                    worker = probe._worker
++                    cancellable = probe._cancellable
++                    harness.fire_timeout()
++
++                    self.assertTrue(cancellable.is_cancelled())
++                    self.assertIs(worker, probe._worker)
++                    listener.assert_called_once_with(False)
++                    self.assertFalse(probe.available(force=True))
++                    self.assertEqual(1, len(harness.threads))
++
++                    harness.complete_worker()
++                    listener.assert_called_once_with(False)
++                    self.assertFalse(probe._available)
++                    self.assertIsNone(probe._worker)
++
++                    self.assertFalse(probe.available(force=True))
++                    self.assertEqual(2, len(harness.threads))
++
++    def test_stale_timeout_does_not_cancel_new_probe(self):
++        probe = atspi.AtspiBusProbe()
++        with _ProbeHarness() as harness:
++            with mock.patch.object(atspi.Gio, "bus_get_sync",
++                                   return_value=self._successful_bus()):
++                with mock.patch.object(atspi.Gio, "DBusConnection") as dbus:
++                    dbus.new_for_address_sync.return_value = mock.Mock()
++                    probe.available()
++                    old_timeout, (callback, args) = \
++                        next(iter(harness.timeouts.items()))
++                    harness.complete_worker()
++                    probe.available(force=True)
++                    worker = probe._worker
++                    cancellable = probe._cancellable
++
++                    harness.timeouts[old_timeout] = (callback, args)
++                    harness.fire_timeout(old_timeout)
++                    self.assertIs(worker, probe._worker)
++                    self.assertFalse(cancellable.is_cancelled())
++
++    def test_shutdown_cancels_without_join_or_restart(self):
++        probe = atspi.AtspiBusProbe()
++        listener = mock.Mock()
++        probe.add_listener(listener)
++        with _ProbeHarness() as harness:
++            with mock.patch.object(atspi.Gio, "bus_get_sync",
++                                   return_value=self._successful_bus()):
++                with mock.patch.object(atspi.Gio, "DBusConnection") as dbus:
++                    dbus.new_for_address_sync.return_value = mock.Mock()
++                    probe.available()
++                    cancellable = probe._cancellable
++                    probe.shutdown()
++
++                    self.assertTrue(cancellable.is_cancelled())
++                    self.assertFalse(probe.available())
++                    self.assertEqual(1, len(harness.threads))
++                    harness.complete_worker()
++                    listener.assert_not_called()
++                    self.assertIsNone(probe._worker)
++                    self.assertFalse(probe.available(force=True))
++                    self.assertEqual(1, len(harness.threads))
++
++
++class TestAtspiListenerRetry(unittest.TestCase):
++    def _tracker(self):
++        tracker = object.__new__(atspi.AtspiStateTracker)
++        tracker._retry_timer_id = None
++        tracker._retry_desired = False
++        tracker._bus_watch_timer_id = None
++        tracker._atspi_probe_active = True
++        tracker._focus_listeners_registered = False
++        tracker._text_listeners_registered = False
++        tracker._keystroke_listeners_registered = False
++        tracker._update_listeners = mock.Mock()
++        tracker.has_listeners = mock.Mock(return_value=True)
++        return tracker
++
++    def test_retry_is_completed_by_async_result_callback(self):
++        tracker = self._tracker()
++        with mock.patch.object(atspi, "atspi_bus_available",
++                               return_value=False) as available:
++            with mock.patch.object(atspi.GLib, "timeout_add_seconds",
++                                   return_value=7) as timer:
++                tracker._schedule_atspi_retry()
++                tracker._retry_timer_id = None
++                tracker._retry_atspi_bus()
++                self.assertEqual(2, timer.call_count)
++                available.assert_called_once_with(force=True)
++                tracker._update_listeners.assert_not_called()
++
++        with mock.patch.object(atspi.GLib, "source_remove"):
++            tracker._on_atspi_bus_probe(True)
++        tracker._update_listeners.assert_called_once()
++        self.assertFalse(tracker._retry_desired)
++
++    def test_watchdog_failure_disables_listeners_and_retries(self):
++        tracker = self._tracker()
++        tracker._focus_listeners_registered = True
++        tracker._text_listeners_registered = True
++        tracker._keystroke_listeners_registered = True
++        with mock.patch.object(atspi.GLib, "timeout_add_seconds",
++                               return_value=4):
++            tracker._on_atspi_bus_probe(False)
++
++        self.assertFalse(tracker._focus_listeners_registered)
++        self.assertFalse(tracker._text_listeners_registered)
++        self.assertFalse(tracker._keystroke_listeners_registered)
++        self.assertTrue(tracker._retry_desired)
++        self.assertEqual(4, tracker._retry_timer_id)
++
++    def test_watchdog_success_reschedules_health_check(self):
++        tracker = self._tracker()
++        with mock.patch.object(atspi.GLib, "timeout_add_seconds",
++                               return_value=4):
++            tracker._on_atspi_bus_probe(True)
++
++        self.assertEqual(4, tracker._bus_watch_timer_id)
++        self.assertFalse(tracker._retry_desired)
++
++    def test_cleanup_blocks_late_callback(self):
++        tracker = self._tracker()
++        tracker._atspi_probe_active = False
++        tracker._on_atspi_bus_probe(True)
++        tracker._update_listeners.assert_not_called()
++        tracker.has_listeners.assert_not_called()
++
++
++class TestKeySynthRetry(unittest.TestCase):
++    def _changer(self):
++        changer = object.__new__(kbdmod.TextChangerKeyStroke)
++        changer.keyboard = object()
++        changer._atspi_retry_timer_id = None
++        changer._atspi_probe_active = True
++        changer._update_key_synth = mock.Mock()
++        return changer
++
++    def test_probe_result_re_evaluates_key_synth(self):
++        changer = self._changer()
++        changer._atspi_retry_timer_id = 3
++        with mock.patch.object(kbdmod.GLib, "source_remove") as remove:
++            changer._on_atspi_bus_probe(True)
++        changer._update_key_synth.assert_called_once()
++        self.assertIsNone(changer._atspi_retry_timer_id)
++        remove.assert_called_once_with(3)
++
++    def test_cleanup_blocks_late_key_synth_callback(self):
++        changer = self._changer()
++        changer._atspi_probe_active = False
++        changer._on_atspi_bus_probe(False)
++        changer._update_key_synth.assert_not_called()
++
++
++class _SniMessage:
++    def __init__(self, path="/org/ayatana/appindicator/Onboard",
++                 coordinates=None):
++        self._path = path
++        self._coordinates = coordinates
++
++    def get_message_type(self):
++        return Gio.DBusMessageType.METHOD_CALL
++
++    def get_interface(self):
++        return "org.kde.StatusNotifierItem"
++
++    def get_member(self):
++        return "Activate"
++
++    def get_path(self):
++        return self._path
++
++    def get_body(self):
++        if self._coordinates is None:
++            return None
++        return GLib.Variant("(ii)", self._coordinates)
++
++
++class TestSniActivateFilter(unittest.TestCase):
++    def test_activate_is_dispatched_to_main_loop(self):
++        called = []
++        flt = indicator._SniActivateFilter(
++            lambda position: called.append(position))
++        message = _SniMessage(coordinates=(120, 240))
++
++        with mock.patch.object(indicator.GLib, "idle_add") as idle:
++            result = flt._on_message(None, message, True)
++
++        self.assertIs(message, result)
++        idle.assert_called_once()
++        self.assertEqual((120, 240), idle.call_args.args[1])
++        self.assertEqual([], called)   # never run on the GDBus thread
++
++    def test_foreign_path_is_ignored(self):
++        flt = indicator._SniActivateFilter(lambda position: None)
++        message = _SniMessage("/org/example/Other")
++
++        with mock.patch.object(indicator.GLib, "idle_add") as idle:
++            flt._on_message(None, message, True)
++
++        idle.assert_not_called()
++
++
++class TestContextMenuPopover(unittest.TestCase):
++    def setUp(self):
++        if not Gtk.init_check():
++            self.skipTest("no GTK display")
++        lockdown = mock.Mock(disable_preferences=False, disable_quit=False)
++        lockdown_patcher = mock.patch.object(indicator.config, "lockdown",
++                                             lockdown, create=True)
++        lockdown_patcher.start()
++        self.addCleanup(lockdown_patcher.stop)
++        self.menu = indicator.ContextMenu()
++        self._windows = []
++
++    def tearDown(self):
++        popover = getattr(self.menu, "_popover", None)
++        if popover is not None:
++            self.menu._on_popover_closed(popover)
++        for window in self._windows:
++            window.destroy()
++
++    def _window(self):
++        window = Gtk.Window()
++        self._windows.append(window)
++        return window
++
++    def test_popover_is_owned_by_menu_button_not_window(self):
++        window = self._window()
++        host = Gtk.MenuButton()
++        host.set_has_frame(False)
++        host.set_always_show_arrow(False)
++        host.set_can_target(False)
++        host.set_focusable(False)
++        host.set_size_request(1, 1)
++        window.set_child(host)
++        window.present()
++        context = GLib.MainContext.default()
++        for _ in range(20):
++            while context.pending():
++                context.iteration(False)
++            if host.get_mapped():
++                break
++        self.assertTrue(host.get_mapped())
++
++        parent = mock.Mock()
++        parent.get_popover_host.return_value = host
++        self.menu.popup(parent=parent)
++
++        popover = self.menu._popover
++        self.assertIs(host, popover.get_parent())
++        self.assertIs(popover, host.get_popover())
++        self.assertNotIsInstance(popover.get_parent(), Gtk.Window)
++        for _ in range(20):
++            while context.pending():
++                context.iteration(False)
++            if popover.get_mapped():
++                break
++        self.assertTrue(popover.get_mapped())
++
++    def test_wayland_anchor_uses_sni_coordinates_not_x11_pointer(self):
++        plain_window = self._window()
++        with mock.patch.object(indicator.WaylandUtils, "is_wayland",
++                               return_value=True):
++            with mock.patch.object(indicator.WaylandUtils,
++                                   "init_layer_shell", return_value=True):
++                with mock.patch.object(indicator.WaylandUtils,
++                                       "set_layer_shell_position") as position:
++                    with mock.patch.object(self.menu, "_pointer_position") \
++                         as pointer:
++                        self.menu.popup(parent=plain_window,
++                                        position=(120, 240))
++
++        popover = self.menu._popover
++        host = popover.get_parent()
++        self.assertIsInstance(host, Gtk.MenuButton)
++        self.assertIsNot(plain_window, host)
++        self.assertIs(host, self.menu._menu_anchor.get_child())
++        position.assert_called_once_with(self.menu._menu_anchor, (120, 240))
++        pointer.assert_not_called()
++
++    def test_temporary_anchor_maps_menu_button_popover(self):
++        util = mock.Mock()
++        with mock.patch.object(indicator.WaylandUtils, "is_wayland",
++                               return_value=False):
++            with mock.patch.object(indicator.osk, "Util", return_value=util):
++                self.menu.popup(parent=None, position=(20, 30))
++                popover = self.menu._popover
++                context = GLib.MainContext.default()
++                for _ in range(30):
++                    while context.pending():
++                        context.iteration(False)
++                    if popover.get_mapped():
++                        break
++
++        self.assertIsInstance(popover.get_parent(), Gtk.MenuButton)
++        self.assertTrue(popover.get_mapped())
++        self.assertTrue(util.move_resize.called)
++
++
++class TestWaylandMenuAnchor(unittest.TestCase):
++    def test_sni_coordinates_select_output_and_layer_margins(self):
++        wayland = indicator.WaylandUtils
++        layer_shell = mock.Mock()
++        layer_shell.is_layer_window.return_value = True
++        layer_shell.Edge = mock.Mock(TOP="top", LEFT="left",
++                                     BOTTOM="bottom", RIGHT="right")
++
++        geometries = [
++            mock.Mock(x=0, y=0, width=1920, height=1080),
++            mock.Mock(x=1920, y=0, width=2560, height=1440),
++        ]
++        monitors = []
++        for geometry in geometries:
++            monitor = mock.Mock()
++            monitor.get_geometry.return_value = geometry
++            monitors.append(monitor)
++        model = mock.Mock()
++        model.get_n_items.return_value = len(monitors)
++        model.get_item.side_effect = lambda index: monitors[index]
++        display = mock.Mock()
++        display.get_monitors.return_value = model
++        window = mock.Mock()
++        window.get_display.return_value = display
++
++        with mock.patch.object(wayland, "_get_layer_shell",
++                               return_value=layer_shell):
++            self.assertTrue(wayland.set_layer_shell_position(
++                window, (2500, 300)))
++
++        layer_shell.set_monitor.assert_called_once_with(window, monitors[1])
++        margins = {call.args[1]: call.args[2]
++                   for call in layer_shell.set_margin.call_args_list}
++        self.assertEqual({"left": 580, "top": 300}, margins)
++
++
++if __name__ == "__main__":
++    unittest.main()
+--- a/data/org.onboard.gschema.xml
++++ b/data/org.onboard.gschema.xml
+@@ -336,7 +336,7 @@ delayed-stroke: generate key-press and k
+             <description>Delay in seconds between generated key-strokes when inserting word suggestions or snippets. Mainly meant to work around key-stroke losses in Firefox and other Gtk-2 applications. Has no effect on Gtk-3 applications.</description>
+         </key>
+         <key name="popup-duration" type="d">
+-            <default>0.06</default>
++            <default>0.2</default>
+             <summary>Popup duration</summary>
+             <description>Affects how long a key popup stays open.</description>
+         </key>
+--- a/settings.ui
++++ b/settings.ui
+@@ -321,7 +321,7 @@
+       </row>
+       <row>
+         <col id="0">2</col>
+-        <col id="1">Appsettings.ui (Unity, KDE)</col>
++        <col id="1">AppIndicator (Unity, KDE)</col>
+       </row>
+     </data>
+   </object>
+--- a/setup.py
++++ b/setup.py
+@@ -221,7 +221,8 @@ class Extension_osk(Extension):
+                                "-Wsign-compare",
+                                "-Wdeclaration-after-statement"],
+ 
+-                           **pkgconfig('gtk4-x11', 'x11', 'xi', 'xtst', 'xkbfile',
++                           **pkgconfig('gtk4-x11', 'x11', 'xext', 'xi', 'xtst',
++                                       'xkbfile',
+                                        'wayland-client', 'xkbcommon',
+                                        'dconf', 'libcanberra', 'hunspell',
+                                        'libudev')
+--- a/Onboard/OnboardGtk.py
++++ b/Onboard/OnboardGtk.py
+@@ -49,6 +49,7 @@ except ImportError:
+ from Onboard.KbdWindow       import KbdWindow, KbdPlugWindow
+ from Onboard.Keyboard        import Keyboard
+ from Onboard.KeyboardWidget  import KeyboardWidget
++from Onboard.AtspiStateTracker import shutdown_atspi_bus_probe
+ from Onboard.Indicator       import Indicator
+ from Onboard.LayoutLoaderSVG import LayoutLoaderSVG
+ from Onboard.Appearance      import ColorScheme
+@@ -893,6 +894,8 @@ class OnboardGtk(object):
+                 self.keyboard.scanner = None
+             self.keyboard.cleanup()
+ 
++        shutdown_atspi_bus_probe()
++
+         self.status_icon.cleanup()
+         self.status_icon = None
+ 
+--- a/Onboard/WaylandUtils.py
++++ b/Onboard/WaylandUtils.py
+@@ -454,6 +454,58 @@ def set_anchor_top(window, expand=False)
+     ls.set_anchor(window, ls.Edge.RIGHT, expand)
+ 
+ 
++def set_layer_shell_position(window, position):
++    """
++    Place a 1x1 layer surface at StatusNotifierItem screen coordinates.
++
++    Wayland deliberately has no global-pointer query. The SNI host supplies
++    these coordinates with Activate/ContextMenu, so use those instead of an
++    X11 pointer position and clamp them to the nearest output.
++    """
++    ls = _get_layer_shell()
++    if ls is None or not ls.is_layer_window(window) or position is None:
++        return False
++
++    try:
++        x, y = (int(position[0]), int(position[1]))
++    except (IndexError, TypeError, ValueError):
++        return False
++
++    display = window.get_display() or Gdk.Display.get_default()
++    monitors = display.get_monitors() if display is not None else None
++    if monitors is None or monitors.get_n_items() == 0:
++        return False
++
++    selected = None
++    selected_geometry = None
++    selected_distance = None
++    for index in range(monitors.get_n_items()):
++        monitor = monitors.get_item(index)
++        geometry = monitor.get_geometry()
++        dx = max(geometry.x - x, 0,
++                 x - (geometry.x + geometry.width - 1))
++        dy = max(geometry.y - y, 0,
++                 y - (geometry.y + geometry.height - 1))
++        distance = dx * dx + dy * dy
++        if selected_distance is None or distance < selected_distance:
++            selected = monitor
++            selected_geometry = geometry
++            selected_distance = distance
++
++    left = min(max(x - selected_geometry.x, 0),
++               max(selected_geometry.width - 1, 0))
++    top = min(max(y - selected_geometry.y, 0),
++              max(selected_geometry.height - 1, 0))
++    ls.set_monitor(window, selected)
++    ls.set_anchor(window, ls.Edge.TOP, True)
++    ls.set_anchor(window, ls.Edge.LEFT, True)
++    ls.set_anchor(window, ls.Edge.BOTTOM, False)
++    ls.set_anchor(window, ls.Edge.RIGHT, False)
++    ls.set_margin(window, ls.Edge.LEFT, left)
++    ls.set_margin(window, ls.Edge.TOP, top)
++    return True
++
++
+ def clear_anchors(window):
+     """ Detach the window from screen edges (i.e. floating mode). """
+     ls = _get_layer_shell()

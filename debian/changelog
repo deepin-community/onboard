@@ -1,3 +1,60 @@
+onboard (1.4.1.1-deepin13) unstable; urgency=medium
+
+  * Port to GTK4, drop the GTK3 dependency (quilt patch, upstream
+    onboard-osk PR#86).
+  * Add debian/patches/1013_gtk4-port.patch: Gtk 4.0/Gdk 4.0, Gio.Menu
+    popover menus, AyatanaAppIndicatorGlib status provider, Xlib-based
+    XEmbed, event controllers; osk extension built against gtk4-x11 with
+    wayland-client and xkbcommon.
+  * Patch also carries the upstream modules and gschema keys the GTK4
+    code needs; unrelated upstream 1.4.4 content (translations, layouts,
+    themes, icons, docs) is not imported, and the security hardening
+    from PR#86 is left out.
+  * debian/control: libgtk-3-dev -> libgtk-4-dev, gir1.2-gtk-3.0 ->
+    gir1.2-gtk-4.0; add libxkbcommon-dev and pkg-config; recommend
+    gir1.2-ayatanaappindicatorglib-2.0 and gir1.2-gtk4layershell-1.0.
+  * Add 1014 patch: probe the AT-SPI bus (org.a11y.Bus.GetAddress) and
+    AyatanaAppIndicatorGlib before use; when either is unusable, disable
+    AT-SPI tracking / fall back to the GTK popover menu instead of
+    aborting the process from libatspi/g_error.
+  * Add 1015 patch with review fixes: use LAUNCHER_ARCTICA_GREETER so key
+    presses work again, resolve widget surfaces via Gtk.Native, keep X11
+    geometry in logical pixels (HiDPI), restore the XI2 GIL handling,
+    keep Enter/backslash/left Shift on ANSI layouts, restore theme colours
+    for hover/pressed/insensitive keys, fix the indicator menu action
+    namespace and SNI path, and bound the AT-SPI/AppIndicator probes.
+    Also stop the keyboard from stealing the X11 input focus on click
+    (re-apply WM hints after map, _NET_WM_USER_TIME=0, restore focus to
+    the previous window on press), so XTest keys reach the user's input
+    field again.
+  * Address the follow-up review: rename the shadowed local variable in
+    TouchInput._on_touch_event() (UnboundLocalError on GTK4 touch
+    sequences), add the missing XEmbed set_xembed_info() and correct the
+    XEMBED_EMBEDDED_NOTIFY fields/order, dispatch the SNI Activate UI
+    callback onto the GLib main thread and show the left-click menu via a
+    PopoverMenu, and retry AT-SPI probing every 30s instead of caching
+    failure for the whole process lifetime.
+  * Set the XEmbed _XEMBED_INFO property with the _XEMBED_INFO atom as its
+    type (not CARDINAL), and parent the indicator's PopoverMenu to the
+    keyboard Gtk.Window instead of the LayoutView drawing area.
+  * Follow-up review round 3: refresh _XEMBED_INFO when the embedded window
+    is mapped/unmapped; when the keyboard window is hidden, anchor the tray
+    menu PopoverMenu to a 1x1 override-redirect window at the pointer; run
+    the blocking AT-SPI GDBus connect in a worker thread (a GLib timeout
+    cannot fire while the main loop is blocked); expire successful AT-SPI
+    probe results and add a bus watchdog that disables listeners when the
+    bus disappears and re-registers them when it returns.
+  * Extend Onboard/test/test_atspi_recovery.py with success expiry, bus
+    disconnect and watchdog coverage.
+    Build-depend on libxext-dev now that osk uses XShape explicitly.
+  * Follow-up review round 4: host PopoverMenu in dedicated
+    Gtk.MenuButton widgets, use StatusNotifierItem activation
+    coordinates and layer-shell on Wayland, and make AT-SPI probes
+    cancellable single-flight workers with asynchronous main-context
+    callbacks, timeout, cleanup and key-synth recovery.
+
+ -- lichenggang <lichenggang@uniontech.com>  Mon, 07 Dec 2026 18:40:00 +0800
+
 onboard (1.4.1.1-deepin12) unstable; urgency=medium
 
   * debian/rules:
