@@ -1,3 +1,17 @@
+onboard (1.4.1.1-deepin15) unstable; urgency=medium
+
+  * Force override-redirect for the keyboard window on XWayland
+    (patches/1015). Treeland's XWM focuses the keyboard window when it is
+    clicked even with WM_HINTS input=False and _NET_WM_USER_TIME=0, so
+    right after the first key press the compositor routes the synthesized
+    key events back into Onboard itself and nothing reaches the user's
+    text field -- clicking the virtual keyboard produced no characters.
+    An override-redirect surface is unmanaged and can never take the
+    keyboard focus; real X11 sessions keep the previous force-to-top /
+    docking based behaviour.
+
+ -- lichenggang <lichenggang@uniontech.com>  Wed, 09 Dec 2026 21:00:00 +0800
+
 onboard (1.4.1.1-deepin14) unstable; urgency=medium
 
   * Ship a udev uaccess rule for /dev/uinput (debian/onboard-common.udev).
