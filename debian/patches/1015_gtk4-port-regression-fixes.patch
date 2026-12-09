@@ -39,7 +39,8 @@ Comment:
  * Tests: cover asynchronous probe success/failure, timeout cancellation,
    single-flight and stale callbacks, listener/key-synth recovery, SNI
    coordinate dispatch, real Gtk.MenuButton popover mapping, and Wayland
-   layer-shell anchor selection.
+   layer-shell anchor selection. Wait for the D-Bus keyboard object in
+   migration tests instead of assuming startup always takes one second.
  * WindowUtils: resolve the GdkSurface through Gtk.Widget.get_native() so
    popups/dwell/touch handles on plain widgets stop raising AttributeError;
    convert X11 device pixels to GTK logical pixels at the X boundary, which
@@ -2578,3 +2579,61 @@ Comment:
 +
 +if __name__ == "__main__":
 +    unittest.main()
+--- a/Onboard/test/test_migration.py
++++ b/Onboard/test/test_migration.py
+@@ -25,6 +25,8 @@ import subprocess
+ import unittest
+ from contextlib import contextmanager
+ 
++import dbus
++
+ 
+ class TestMigration(unittest.TestCase):
+ 
+@@ -141,14 +143,44 @@ class TestMigration(unittest.TestCase):
+             env["LANG"] = "en_US.UTF-8"
+ 
+             p = subprocess.Popen(["./onboard"], env=env)
+-            time.sleep(1)
++            self._wait_until_ready(p)
+             yield p
+ 
+         finally:
+-            p.terminate()
++            if p.poll() is None:
++                p.terminate()
+             p.wait()
+ 
+     @staticmethod
++    def _wait_until_ready(process):
++        """ Wait until config migration and D-Bus export have completed. """
++        name = "org.onboard.Onboard"
++        path = "/org/onboard/Onboard/Keyboard"
++        bus = dbus.SessionBus()
++        proxy = None
++        deadline = time.monotonic() + 60.0
++
++        while time.monotonic() < deadline:
++            if process.poll() is not None:
++                raise RuntimeError("Onboard exited before becoming ready")
++
++            if proxy is None and bus.name_has_owner(name):
++                proxy = bus.get_object(name, path)
++
++            if proxy is not None:
++                try:
++                    proxy.Introspect(
++                        dbus_interface=dbus.INTROSPECTABLE_IFACE,
++                        timeout=1.0)
++                    return
++                except dbus.DBusException:
++                    pass
++
++            time.sleep(0.05)
++
++        raise TimeoutError("Timed out waiting for Onboard's D-Bus service")
++
++    @staticmethod
+     def _touch(fn, size):
+         import pathlib
+         with pathlib.Path(fn).open(mode="w") as f:
