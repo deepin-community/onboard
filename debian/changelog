@@ -56,6 +56,10 @@ onboard (1.4.1.1-deepin13) unstable; urgency=medium
     start activated instances hidden so the request shows, rather than
     hides, the keyboard.
   * Add D-Bus activation visibility regression tests.
+  * Generate a private en_US.UTF-8 locale for package tests and build-
+    depend on locales; minimal builders, including riscv64, may
+    otherwise fall back to the C locale and fail
+    test_migrate_user_model.
 
  -- lichenggang <lichenggang@uniontech.com>  Mon, 07 Dec 2026 18:40:00 +0800
 
