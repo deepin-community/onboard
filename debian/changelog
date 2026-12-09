@@ -52,6 +52,10 @@ onboard (1.4.1.1-deepin13) unstable; urgency=medium
     coordinates and layer-shell on Wayland, and make AT-SPI probes
     cancellable single-flight workers with asynchronous main-context
     callbacks, timeout, cleanup and key-synth recovery.
+  * Fix the first dock ToggleVisible request after D-Bus activation:
+    start activated instances hidden so the request shows, rather than
+    hides, the keyboard.
+  * Add D-Bus activation visibility regression tests.
 
  -- lichenggang <lichenggang@uniontech.com>  Mon, 07 Dec 2026 18:40:00 +0800
 
