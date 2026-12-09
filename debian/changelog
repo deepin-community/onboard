@@ -1,3 +1,15 @@
+onboard (1.4.1.1-deepin14) unstable; urgency=medium
+
+  * Ship a udev uaccess rule for /dev/uinput (debian/onboard-common.udev).
+    On Wayland sessions the uinput key-synth is the only backend that can
+    inject keys into arbitrary applications, but /dev/uinput is root:root
+    0600, so onboard silently fell back to nothing and clicking the virtual
+    keyboard produced no characters (e.g. Treeland). uaccess grants the
+    active session user a logind device ACL, the same mechanism used for
+    /dev/input/event*.
+
+ -- lichenggang <lichenggang@uniontech.com>  Wed, 09 Dec 2026 16:00:00 +0800
+
 onboard (1.4.1.1-deepin13) unstable; urgency=medium
 
   * Port to GTK4, drop the GTK3 dependency (quilt patch, upstream
