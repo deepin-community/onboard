@@ -1,10 +1,13 @@
 Description: Fix regressions found while reviewing the GTK4 port.
 Author: lichenggang <lichenggang@uniontech.com>
 Forwarded: not-needed
-Last-Update: 2026-12-07
+Last-Update: 2026-12-09
 Comment:
  Follow-up fixes on top of 1013/1014:
  .
+ * D-Bus activation: start hidden when DBUS_STARTER_ADDRESS is set, so the
+   dock's first ToggleVisible request shows the keyboard instead of hiding
+   the initially visible window (notably in Treeland sessions).
  * Keyboard: use LAUNCHER_ARCTICA_GREETER (the 1.4.4 Unity rename was
    ported incompletely); every key press raised AttributeError, so Onboard
    could not type at all. Also fix is_first_layer_active(), which passed
@@ -2492,3 +2495,86 @@ Comment:
  def clear_anchors(window):
      """ Detach the window from screen edges (i.e. floating mode). """
      ls = _get_layer_shell()
+--- a/Onboard/Config.py
++++ b/Onboard/Config.py
+@@ -1082,9 +1082,13 @@ class Config(ConfigObject):
+         return bool(self.mousetweaks) and self.mousetweaks.is_active()
+ 
+     def is_visible_on_start(self):
++        # A D-Bus activated instance already has a visibility request queued.
++        # Start hidden so ToggleVisible() shows the keyboard instead of
++        # immediately hiding the initially visible window.
+         return self.xid_mode or \
+                not self.start_minimized and \
+-               not self.auto_show.enabled
++               not self.auto_show.enabled and \
++               not os.environ.get("DBUS_STARTER_ADDRESS")
+ 
+     def is_auto_show_enabled(self):
+         return not self.xid_mode and \
+--- /dev/null
++++ b/Onboard/test/test_dbus_activation.py
+@@ -0,0 +1,63 @@
++#!/usr/bin/python3
++
++# Copyright © 2026 Onboard contributors
++#
++# This file is part of Onboard.
++#
++# Onboard is free software; you can redistribute it and/or modify
++# it under the terms of the GNU General Public License as published by
++# the Free Software Foundation; either version 3 of the License, or
++# (at your option) any later version.
++#
++# Onboard is distributed in the hope that it will be useful,
++# but WITHOUT ANY WARRANTY; without even the implied warranty of
++# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++# GNU General Public License for more details.
++#
++# You should have received a copy of the GNU General Public License
++# along with this program. If not, see <http://www.gnu.org/licenses/>.
++
++import os
++import unittest
++from unittest import mock
++
++from Onboard.Config import Config
++
++
++class TestDBusActivationVisibility(unittest.TestCase):
++
++    @staticmethod
++    def _is_visible(xid_mode=False, start_minimized=False,
++                    auto_show=False):
++        config = mock.Mock()
++        config.xid_mode = xid_mode
++        config.start_minimized = start_minimized
++        config.auto_show.enabled = auto_show
++        return Config.is_visible_on_start(config)
++
++    def test_regular_start_is_visible(self):
++        with mock.patch.dict(os.environ, {}, clear=True):
++            self.assertTrue(self._is_visible())
++
++    def test_dbus_activation_starts_hidden(self):
++        with mock.patch.dict(
++                os.environ,
++                {"DBUS_STARTER_ADDRESS": "unix:path=/tmp/onboard-test"},
++                clear=True):
++            self.assertFalse(self._is_visible())
++
++    def test_xembed_start_remains_visible(self):
++        with mock.patch.dict(
++                os.environ,
++                {"DBUS_STARTER_ADDRESS": "unix:path=/tmp/onboard-test"},
++                clear=True):
++            self.assertTrue(self._is_visible(xid_mode=True))
++
++    def test_other_hidden_start_modes_are_unchanged(self):
++        with mock.patch.dict(os.environ, {}, clear=True):
++            self.assertFalse(self._is_visible(start_minimized=True))
++            self.assertFalse(self._is_visible(auto_show=True))
++
++
++if __name__ == "__main__":
++    unittest.main()
