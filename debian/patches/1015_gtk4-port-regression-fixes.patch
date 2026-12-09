@@ -22,6 +22,10 @@ Comment:
    keys back into Onboard and nothing reaches the text field. Force
    override-redirect for XWayland sessions (Config.is_override_redirect);
    an unmanaged surface can never take the keyboard focus.
+ * Key-synth under XWayland: XTest events stay inside the XWayland server,
+   so native Wayland clients (file managers, browsers) never receive them
+   while X11 clients do. Prefer uinput (reaches both through the
+   compositor) and keep XTest only as a fallback.
  * TouchInput: rename the shadowed local "id" in _on_touch_event(), which
    raised UnboundLocalError on every GTK4 touch sequence.
  * XEmbed: add set_xembed_info() (_XEMBED_INFO typed with the _XEMBED_INFO
@@ -1265,7 +1269,35 @@ Comment:
      def _update_key_synth(self):
          key_synth_id = KeySynthEnum(config.keyboard.key_synth)
          if key_synth_id == KeySynthEnum.AUTO:
-@@ -357,6 +388,7 @@ class TextChangerKeyStroke(TextChanger):
+@@ -339,6 +370,16 @@ class TextChangerKeyStroke(TextChanger):
+                 key_synth_candidates = [
+                     KeySynthEnum.UINPUT,
+                     KeySynthEnum.ATSPI]
++            elif WaylandUtils.is_xwayland():
++                # XTest events stay inside the XWayland server: X11 clients
++                # receive them, native Wayland clients (file managers,
++                # browsers, ...) never do. uinput goes through the
++                # compositor and reaches both, so prefer it and keep XTest
++                # only as a fallback for when /dev/uinput is unavailable.
++                key_synth_candidates = [
++                    KeySynthEnum.UINPUT,
++                    KeySynthEnum.XTEST,
++                    KeySynthEnum.ATSPI]
+             else:
+                 key_synth_candidates = [
+                     KeySynthEnum.XTEST,
+@@ -352,11 +393,16 @@ class TextChangerKeyStroke(TextChanger):
+                 _logger.warning("Key-synth 'AT-SPI' unavailable "
+                                 "(accessibility bus not reachable), "
+                                 "falling back to XTest")
+-                key_synth_candidates = [KeySynthEnum.XTEST,
+-                                        KeySynthEnum.UINPUT]
++                if WaylandUtils.is_xwayland():
++                    key_synth_candidates = [KeySynthEnum.UINPUT,
++                                            KeySynthEnum.XTEST]
++                else:
++                    key_synth_candidates = [KeySynthEnum.XTEST,
++                                            KeySynthEnum.UINPUT]
              key_synth_candidates = [id_ for id_
                                      in key_synth_candidates
                                      if id_ != KeySynthEnum.ATSPI]
@@ -1273,7 +1305,32 @@ Comment:
  
          _logger.debug("Key-synth candidates: {}"
                        .format(key_synth_candidates))
-@@ -425,6 +457,9 @@ class TextChangerKeyStroke(TextChanger):
+@@ -390,10 +436,11 @@ class TextChangerKeyStroke(TextChanger):
+                         if id_ == KeySynthEnum.UINPUT:
+                             uinput_failed_reason = str(ex)
+ 
+-        # On Wayland, uinput is the only backend that can actually inject keys
+-        # into arbitrary applications. If it failed, surface a one-time
+-        # actionable error so the user knows what to do.
+-        if WaylandUtils.is_wayland() and \
++        # On Wayland (native or via XWayland), uinput is the only backend
++        # that can actually inject keys into arbitrary applications. If it
++        # failed, surface a one-time actionable error so the user knows
++        # what to do.
++        if (WaylandUtils.is_wayland() or WaylandUtils.is_xwayland()) and \
+            uinput_failed_reason is not None and \
+            key_synth_id != KeySynthEnum.UINPUT:
+             _logger.warning(
+@@ -410,7 +457,7 @@ class TextChangerKeyStroke(TextChanger):
+         # uinput's open() can succeed (so the OSError above was never
+         # raised) while the resulting /dev/input/eventN is still unreadable
+         # by the compositor -> keystrokes vanish silently. Detect that.
+-        if WaylandUtils.is_wayland() and \
++        if (WaylandUtils.is_wayland() or WaylandUtils.is_xwayland()) and \
+            key_synth_id == KeySynthEnum.UINPUT:
+             ok, msg = WaylandUtils.diagnose_uinput_event_device(
+                 UINPUT_DEVICE_NAME)
+@@ -425,6 +472,9 @@ class TextChangerKeyStroke(TextChanger):
          self._key_synth = key_synth
  
      def cleanup(self):
@@ -1283,7 +1340,7 @@ Comment:
          # Somehow keyboard objects don't get released
          # when switching layouts, there are still
          # excess references/memory leaks somewhere.
-@@ -437,6 +472,9 @@ class TextChangerKeyStroke(TextChanger):
+@@ -437,6 +487,9 @@ class TextChangerKeyStroke(TextChanger):
          if self._key_synth_atspi:
              self._key_synth_atspi.cleanup()
              self._key_synth_atspi = None
@@ -1293,7 +1350,7 @@ Comment:
  
          TextChanger.cleanup(self)
  
-@@ -1130,7 +1168,8 @@ class Keyboard(WordSuggestions):
+@@ -1130,7 +1183,8 @@ class Keyboard(WordSuggestions):
                  self._active_layer_ids[parent_layer_id] = layer_id
  
      def is_first_layer_active(self, parent_layer_id=None):
@@ -1303,7 +1360,7 @@ Comment:
  
      def _init_active_layers(self):
          """
-@@ -1901,7 +1940,7 @@ class Keyboard(WordSuggestions):
+@@ -1901,7 +1955,7 @@ class Keyboard(WordSuggestions):
          """
          Activate the first layer if key allows it.
          """
@@ -1312,7 +1369,7 @@ Comment:
             not self._layer_locked:
  
              unlatch = key.can_unlatch_layer()
-@@ -2221,7 +2260,7 @@ class Keyboard(WordSuggestions):
+@@ -2221,7 +2275,7 @@ class Keyboard(WordSuggestions):
  
              # Unity-greeter gets return stuck on login again in Zesty.
              # -> sent key-down/key-up on release
