@@ -1,0 +1,5 @@
+# onboard's uinput key-synth backend needs write access to /dev/uinput,
+# which is root:root 0600 by default. uaccess grants the active session
+# user a device ACL via systemd-logind, the same mechanism used for
+# /dev/input/event* devices.
+KERNEL=="uinput", MODE="0660", TAG+="uaccess"
