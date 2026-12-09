@@ -60,6 +60,9 @@ onboard (1.4.1.1-deepin13) unstable; urgency=medium
     depend on locales; minimal builders, including riscv64, may
     otherwise fall back to the C locale and fail
     test_migrate_user_model.
+  * Make migration tests wait for the D-Bus keyboard object instead of a
+    fixed one-second delay, avoiding startup-time races on slow builders
+    such as riscv64.
 
  -- lichenggang <lichenggang@uniontech.com>  Mon, 07 Dec 2026 18:40:00 +0800
 
