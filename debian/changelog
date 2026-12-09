@@ -1,3 +1,14 @@
+onboard (1.4.1.1-deepin16) unstable; urgency=medium
+
+  * Prefer the uinput key-synth on XWayland sessions (patches/1015).
+    XTest events stay inside the XWayland server: X11 clients receive
+    them, but native Wayland clients (file managers, browsers, ...) never
+    do, so clicking the virtual keyboard still produced no characters in
+    them. uinput is routed by the compositor and reaches both kinds of
+    clients; XTest remains the fallback when /dev/uinput is unavailable.
+
+ -- lichenggang <lichenggang@uniontech.com>  Wed, 09 Dec 2026 21:30:00 +0800
+
 onboard (1.4.1.1-deepin15) unstable; urgency=medium
 
   * Force override-redirect for the keyboard window on XWayland
