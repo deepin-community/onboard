@@ -1,0 +1,188 @@
+Description: Fix stray Onboard window while the lock screen embeds the keyboard.
+Author: lichenggang <lichenggang@uniontech.com>
+Forwarded: not-needed
+Last-Update: 2026-12-15
+Comment:
+ The XEmbed client window is a plain GTK4 toplevel until an embedder
+ reparents it, and GTK4 maps it as soon as it is presented. On the DDE lock
+ screen dde-session-shell starts "onboard -e" and only later creates the
+ Qt window container that embeds it, so Onboard's window was shown as a
+ stray, WM-decorated "Onboard" window on top of the desktop (and again
+ whenever the embedder detached the window) until the process was killed.
+ The same window also flashed at the centre of the screen while logging
+ out: the lock screen's shutdown page starts the XEmbed client inside the
+ still-running desktop session, so KWin placed the decorated, unpainted
+ 400x400 window in the middle of the screen during the fade to the greeter.
+ .
+ Watch the X11 parent of the client window and present it only after it has
+ been reparented into the embedder's window; hide it again when it is
+ reparented back to the root window so it can never linger as a standalone
+ toplevel. The monitor is skipped (and the previous behavior kept) if the
+ Xlib check is unavailable.
+ .
+ Also guard the realize callback's focus tracking call, which only exists on
+ the regular keyboard window; the XEmbed client raised AttributeError on
+ every start.
+
+--- a/Onboard/KbdWindow.py
++++ b/Onboard/KbdWindow.py
+@@ -482,7 +482,10 @@
+             pass
+         else:
+             self._apply_window_hints()
+-            self._track_active_window()
++            # Focus tracking lives in KbdWindow only; the XEmbed client
++            # (KbdPlugWindow) inherits this callback but never needs it.
++            if hasattr(self, "_track_active_window"):
++                self._track_active_window()
+             set_unity_property(self)
+ 
+         if not config.xid_mode:
+@@ -1977,7 +1980,68 @@
+             set_xembed_info(self.get_id(), True)
+         except Exception as e:
+             _logger.warning("Could not set _XEMBED_INFO: %s", e)
+-        self.present()
++
++        # Show the window only after the embedder has reparented it. GTK4
++        # maps a plain toplevel immediately, so presenting now would flash a
++        # stray, WM-decorated "Onboard" window on the desktop until the
++        # embedder (e.g. the DDE lock screen) finishes embedding it.
++        self._xembed_embedded = False
++        self._xembed_visible_requested = False
++        self._xembed_monitor = None
++        self._xembed_poll_id = 0
++        try:
++            from Onboard.XEmbed import WindowParentMonitor
++            self._xembed_monitor = WindowParentMonitor()
++        except Exception as e:
++            # Without X11 monitoring we cannot tell when embedding happened,
++            # so fall back to the previous, immediate-show behavior.
++            _logger.warning("Could not monitor XEmbed embedding state: %s", e)
++            self._xembed_embedded = True
++            self.present()
++        else:
++            self._xembed_poll_id = GLib.timeout_add(100, self._on_embed_poll)
++        self.connect("destroy", self._on_plug_destroy)
++
++    def _on_embed_poll(self):
++        """Detect XEmbed reparenting, which GTK4 does not report."""
++        if self._xembed_monitor is None:
++            self._xembed_poll_id = 0
++            return False
++        try:
++            embedded = self._xembed_monitor.is_embedded(self.get_id())
++        except Exception:
++            embedded = False
++        if embedded != self._xembed_embedded:
++            self._xembed_embedded = embedded
++            if embedded:
++                if self._xembed_visible_requested:
++                    Gtk.Window.set_visible(self, True)
++            else:
++                # Reparented back to the root window: the embedder is gone.
++                # Hide instead of lingering as a standalone window.
++                Gtk.Window.set_visible(self, False)
++        return True
++
++    def _on_plug_destroy(self, *args):
++        if self._xembed_poll_id:
++            GLib.source_remove(self._xembed_poll_id)
++            self._xembed_poll_id = 0
++        if self._xembed_monitor is not None:
++            self._xembed_monitor.close()
++            self._xembed_monitor = None
++
++    def set_embedded_visible(self, visible):
++        """Apply a visibility request for an XEmbed client window.
++
++        Mapping before the embedder reparents the window produces a stray
++        toplevel window, so requests are remembered until embedding is
++        detected by the reparenting poll.
++        """
++        self._xembed_visible_requested = bool(visible)
++        if not visible:
++            Gtk.Window.set_visible(self, False)
++        elif self._xembed_embedded:
++            Gtk.Window.set_visible(self, True)
+ 
+     def _on_configure_event(self, widget=None, event=None):
+         KbdWindowBase._on_configure_event(self, widget, event)
+@@ -2022,6 +2086,9 @@
+                not config.xid_mode:
+                 window.deiconify()
+                 window.present()
++        elif config.xid_mode and \
++             hasattr(window, "set_embedded_visible"):
++            window.set_embedded_visible(visible)
+         else:
+             Gtk.Window.set_visible(window, visible)
+ 
+--- a/Onboard/XEmbed.py
++++ b/Onboard/XEmbed.py
+@@ -71,6 +71,11 @@
+             display, window, c_int, c_int, c_uint, c_uint]
+         self.lib.XResizeWindow.argtypes = [
+             display, window, c_uint, c_uint]
++        self.lib.XQueryTree.argtypes = [
++            display, window, POINTER(window), POINTER(window),
++            POINTER(POINTER(window)), POINTER(c_uint)]
++        self.lib.XQueryTree.restype = c_int
++        self.lib.XFree.argtypes = [c_void_p]
+         self.lib.XInternAtom.argtypes = [display, c_char_p, c_int]
+         self.lib.XInternAtom.restype = c_ulong
+         self.lib.XChangeProperty.argtypes = [
+@@ -104,6 +109,53 @@
+         xlib.lib.XCloseDisplay(display)
+ 
+ 
++class WindowParentMonitor:
++    """
++    Tracks the X11 parent of a native window.
++
++    GTK4 has no XEmbed API and therefore never reports that an embedder
++    reparented our window (or that it was reparented back to the root
++    window). Polling the X tree on a persistent Xlib connection is enough
++    to tell the two states apart, and it keeps the check independent of the
++    toolkit.
++    """
++
++    def __init__(self):
++        self._xlib = _Xlib()
++        self._display = self._xlib.lib.XOpenDisplay(None)
++        if not self._display:
++            raise RuntimeError("cannot open X display")
++        self._root = self._xlib.lib.XDefaultRootWindow(self._display)
++
++    def get_parent(self, xid):
++        """Return the parent window of xid, or None if it is gone."""
++        root_return = c_ulong()
++        parent_return = c_ulong()
++        children = POINTER(c_ulong)()
++        nchildren = c_uint()
++        if not self._xlib.lib.XQueryTree(
++                self._display, c_ulong(int(xid)),
++                ctypes.byref(root_return), ctypes.byref(parent_return),
++                ctypes.byref(children), ctypes.byref(nchildren)):
++            return None
++        if children:
++            self._xlib.lib.XFree(children)
++        return int(parent_return.value)
++
++    def is_embedded(self, xid):
++        parent = self.get_parent(xid)
++        return parent is not None and parent != int(self._root)
++
++    @property
++    def root(self):
++        return int(self._root)
++
++    def close(self):
++        if self._display:
++            self._xlib.lib.XCloseDisplay(self._display)
++            self._display = None
++
++
+ class XEmbedSocket:
+     """
+     An XEmbed socket placed over a GTK4 widget's native toplevel surface.

@@ -1,3 +1,19 @@
+onboard (1.4.1.1-deepin17) unstable; urgency=medium
+
+  * Don't map the XEmbed client window before the embedder reparents it
+    (patches/1016). GTK4 maps a plain toplevel immediately, so the lock
+    screen's XEmbed client could flash a stray, WM-decorated "Onboard"
+    window on the desktop while dde-session-shell was still creating its
+    container, and the same transient window appeared centred on the
+    screen during logout when the lock screen's shutdown page starts the
+    keyboard. Watch the X11 parent instead and only present the window
+    after it has been reparented; hide it again if the embedder detaches
+    it, so it can never linger as a standalone window.
+  * Fix an AttributeError on realize of the XEmbed client window; focus
+    tracking only exists on the regular keyboard window.
+
+ -- lichenggang <lichenggang@uniontech.com>  Mon, 14 Dec 2026 17:49:15 +0800
+
 onboard (1.4.1.1-deepin16) unstable; urgency=medium
 
   * Prefer the uinput key-synth on XWayland sessions (patches/1015).
